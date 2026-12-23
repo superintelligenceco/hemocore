@@ -1,0 +1,18 @@
+Package {
+    name: "hemocore_android"
+    deps: [
+        Dep { name: "ui", source: .Path { path: "../ui" }, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Path { path: "../ui/tokens" } },
+        Dep { name: "ui.android", source: .Path { path: "../ui/android" } },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_android_open",
+            "blood_android_close",
+            "blood_android_event",
+            "blood_android_snapshot",
+            "blood_android_take_sfx",
+        ]
+    }
+    batches: [Batch { name: "hemocore_android", include: ["pkg/hemocore_android/*.blood"] }]
+}

@@ -1,0 +1,419 @@
+/// HEMOCORE — Pure-Blood one-thumb neon orbital survivor for iOS, Android, and Web.
+///
+/// All entity pools use fixed-size inline arrays so the 60fps simulation tick performs
+/// zero heap allocations across every platform.
+namespace hemocore
+
+pub const ARENA_W: f32 = 390.0
+pub const ARENA_H: f32 = 660.0
+
+pub const MAX_ENEMIES: u64 = 40u64
+pub const MAX_BULLETS: u64 = 48u64
+pub const MAX_EBULLETS: u64 = 36u64
+pub const MAX_ORBS: u64 = 48u64
+pub const MAX_PARTICLES: u64 = 40u64
+pub const MAX_RINGS: u64 = 12u64
+pub const MAX_MINES: u64 = 12u64
+
+pub const PLAYER_RADIUS: f32 = 13.0
+pub const SNAPSHOT_LEN: u64 = 32u64
+
+// Sound-event bitmask emitted on each tick so native iOS/Android/Web audio hosts
+// can trigger procedural WebAudio / AVAudioEngine / AAudio SFX without FFI coupling.
+pub const SFX_SHOOT: u32 = 1u32
+pub const SFX_HIT: u32 = 2u32
+pub const SFX_KILL: u32 = 4u32
+pub const SFX_XP: u32 = 8u32
+pub const SFX_LEVEL_UP: u32 = 16u32
+pub const SFX_PLAYER_HIT: u32 = 32u32
+pub const SFX_NOVA: u32 = 64u32
+pub const SFX_BOSS: u32 = 128u32
+pub const SFX_HEAL: u32 = 256u32
+pub const SFX_GAME_OVER: u32 = 512u32
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Title
+    Playing
+    LevelUp
+    Paused
+    GameOver
+}
+
+@derive(Copy, Eq)
+pub enum EnemyKind {
+    Swarmer
+    Sniper
+    Splitter
+    MiniSplit
+    Charger
+    Boss
+}
+
+@derive(Copy, Eq)
+pub enum UpgradeId {
+    TwinVolley
+    OrbitBlades
+    Overclock
+    Piercing
+    MagnetCore
+    NovaCharge
+    VampireLeech
+    ShockMines
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    StartRun
+    RestartRun
+    Tick
+    TogglePause
+    ToggleMute
+    TriggerNova
+    PickUpgrade { slot: u8 }
+    DragStart { x: f32, y: f32, w: f32, h: f32 }
+    DragMove { x: f32, y: f32, w: f32, h: f32 }
+    DragEnd
+    KeyMove { dx: i8, dy: i8 }
+}
+
+@derive(Copy)
+pub struct Enemy {
+    pub active: bool = false
+    pub kind: EnemyKind = EnemyKind.Swarmer
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub hp: f32 = 10.0
+    pub max_hp: f32 = 10.0
+    pub radius: f32 = 12.0
+    pub fire_cd: f32 = 0.0
+    pub phase_t: f32 = 0.0
+    pub flash_t: f32 = 0.0
+    pub xp_value: u32 = 10u32
+    pub score_value: u32 = 25u32
+}
+
+@derive(Copy)
+pub struct Bullet {
+    pub active: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub damage: f32 = 10.0
+    pub pierce_left: u8 = 0u8
+    pub life: f32 = 0.0
+    pub radius: f32 = 4.5
+}
+
+@derive(Copy)
+pub struct EnemyBullet {
+    pub active: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub radius: f32 = 5.5
+    pub life: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Orb {
+    pub active: bool = false
+    pub is_heal: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub value: u32 = 10u32
+    pub life: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Particle {
+    pub active: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub size: f32 = 4.0
+    pub life: f32 = 0.0
+    pub max_life: f32 = 0.4
+    pub color_rgb: u32 = 0xFF1E4Bu32
+}
+
+@derive(Copy)
+pub struct Ring {
+    pub active: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub radius: f32 = 12.0
+    pub max_radius: f32 = 120.0
+    pub life: f32 = 0.0
+    pub max_life: f32 = 0.45
+    pub color_rgb: u32 = 0xFF1E4Bu32
+}
+
+@derive(Copy)
+pub struct Mine {
+    pub active: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub life: f32 = 0.0
+    pub arm_t: f32 = 0.0
+}
+
+pub struct Upgrades {
+    pub volley: u8 = 0u8
+    pub orbit_blades: u8 = 0u8
+    pub overclock: u8 = 0u8
+    pub piercing: u8 = 0u8
+    pub magnet: u8 = 0u8
+    pub nova_charge: u8 = 0u8
+    pub vampire: u8 = 0u8
+    pub mines: u8 = 0u8
+}
+
+pub struct PersistentStats {
+    pub best_score: u64 = 0u64
+    pub best_wave: u32 = 0u32
+    pub total_kills: u64 = 0u64
+    pub runs_played: u32 = 0u32
+    pub muted: bool = false
+}
+
+pub struct Game {
+    pub phase: Phase = Phase.Title
+    pub arena_w: f32 = ARENA_W
+    pub arena_h: f32 = ARENA_H
+
+    // Player kinematics & status
+    pub px: f32 = 195.0
+    pub py: f32 = 409.0
+    pub target_x: f32 = 195.0
+    pub target_y: f32 = 409.0
+    pub dragging: bool = false
+    pub drag_prev_x: f32 = 0.0
+    pub drag_prev_y: f32 = 0.0
+    pub drag_start_x: f32 = 0.0
+    pub drag_start_y: f32 = 0.0
+    pub drag_moved: f32 = 0.0
+    pub last_tap_age: f32 = 10.0
+
+    pub hp: u8 = 5u8
+    pub max_hp: u8 = 5u8
+    pub invuln_t: f32 = 0.0
+    pub fire_cd: f32 = 0.0
+    pub orbit_angle: f32 = 0.0
+    pub mine_cd: f32 = 0.0
+    pub nova_charge: f32 = 40.0
+
+    // Scoring, XP, waves & juice
+    pub score: u64 = 0u64
+    pub kills: u32 = 0u32
+    pub level: u32 = 1u32
+    pub xp: u32 = 0u32
+    pub xp_next: u32 = 50u32
+    pub wave: u32 = 1u32
+    pub wave_timer: f32 = 0.0
+    pub wave_banner_t: f32 = 0.0
+    pub spawn_cd: f32 = 0.6
+    pub boss_spawned_wave: u32 = 0u32
+    pub combo: u32 = 1u32
+    pub combo_t: f32 = 0.0
+    pub new_best: bool = false
+
+    pub time_s: f32 = 0.0
+    pub tick_count: u64 = 0u64
+    pub shake_t: f32 = 0.0
+    pub shake_mag: f32 = 0.0
+    pub flash_alpha: f32 = 0.0
+    pub tick_armed: bool = false
+
+    // Upgrade draft state
+    pub upgrades: Upgrades = Upgrades {}
+    pub choices: [UpgradeId; 3] = [UpgradeId.TwinVolley, UpgradeId.OrbitBlades, UpgradeId.Overclock]
+
+    // Deterministic xorshift64* RNG
+    pub rng: u64 = 0x9E37_79B9_7F4A_7C15u64
+
+    // Sound event bitmask accumulated since host last drained it
+    pub sfx_mask: u32 = 0u32
+    pub dirty_snapshot: bool = false
+
+    // Persistent cross-run records
+    pub stats: PersistentStats = PersistentStats {}
+
+    // Fixed-capacity entity pools (zero heap allocations on tick)
+    pub enemies: [Enemy; 40] = [Enemy {}; 40]
+    pub bullets: [Bullet; 48] = [Bullet {}; 48]
+    pub ebullets: [EnemyBullet; 36] = [EnemyBullet {}; 36]
+    pub orbs: [Orb; 48] = [Orb {}; 48]
+    pub particles: [Particle; 40] = [Particle {}; 40]
+    pub rings: [Ring; 12] = [Ring {}; 12]
+    pub mines: [Mine; 12] = [Mine {}; 12]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Game.new() -> Game {
+    Game {}
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Game.rng_next(mut g: Game) -> u64 {
+    let x = g.rng
+    let x1 = x ^ (x >> 12u64)
+    let x2 = x1 ^ (x1 << 25u64)
+    let x3 = x2 ^ (x2 >> 27u64)
+    g.rng = if x3 == 0u64 { 0xA076_1D64_78BD_642Fu64 } else { x3 }
+    g.rng.wrapping_mul(0x2545_F491_4F6C_DD1Du64)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Game.rng_f32(mut g: Game) -> f32 {
+    let bits = (g.rng_next() >> 40u64).to_u32()
+    bits.to_f32() / 16777216.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Game.rng_range(mut g: Game, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * g.rng_f32()
+}
+
+pub fn upgrade_title(id: UpgradeId) -> str {
+    match id {
+        .TwinVolley => "TWIN VOLLEY"
+        .OrbitBlades => "ORBIT BLADES"
+        .Overclock => "OVERCLOCK"
+        .Piercing => "PIERCING BOLT"
+        .MagnetCore => "MAGNET CORE"
+        .NovaCharge => "NOVA SURGE"
+        .VampireLeech => "VAMPIRE LEECH"
+        .ShockMines => "PLASMA MINES"
+    }
+}
+
+pub fn upgrade_desc(id: UpgradeId) -> str {
+    match id {
+        .TwinVolley => "+1 plasma bolt per volley in a tight spread."
+        .OrbitBlades => "Add a spinning cyan plasma blade around your core."
+        .Overclock => "+22% fire rate and faster projectile velocity."
+        .Piercing => "+1 enemy pierce per bolt and +25% bolt damage."
+        .MagnetCore => "+55% XP shard magnet radius and pull speed."
+        .NovaCharge => "+35% Overdrive Nova charge and wider shockwave."
+        .VampireLeech => "Restore +1 HP immediately and gain +1 Max HP."
+        .ShockMines => "Drop pulsing crimson mines along your flight path."
+    }
+}
+
+pub fn upgrade_accent(id: UpgradeId) -> u32 {
+    match id {
+        .TwinVolley => 0xFF3358u32
+        .OrbitBlades => 0x00E5FFu32
+        .Overclock => 0xFFB800u32
+        .Piercing => 0xFF6B35u32
+        .MagnetCore => 0xB54DFFu32
+        .NovaCharge => 0xFF1E88u32
+        .VampireLeech => 0x10E88Au32
+        .ShockMines => 0xFF4757u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn upgrade_level(u: Upgrades, id: UpgradeId) -> u8 {
+    match id {
+        .TwinVolley => u.volley
+        .OrbitBlades => u.orbit_blades
+        .Overclock => u.overclock
+        .Piercing => u.piercing
+        .MagnetCore => u.magnet
+        .NovaCharge => u.nova_charge
+        .VampireLeech => u.vampire
+        .ShockMines => u.mines
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn upgrade_from_index(idx: u64) -> UpgradeId {
+    match idx % 8u64 {
+        0u64 => UpgradeId.TwinVolley
+        1u64 => UpgradeId.OrbitBlades
+        2u64 => UpgradeId.Overclock
+        3u64 => UpgradeId.Piercing
+        4u64 => UpgradeId.MagnetCore
+        5u64 => UpgradeId.NovaCharge
+        6u64 => UpgradeId.VampireLeech
+        _ => UpgradeId.ShockMines
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u64_le(mut out: [u8], off: u64, v: u64) {
+    write_u32_le(mut out, off, (v & 0xFFFF_FFFFu64).to_u32())
+    write_u32_le(mut out, off + 4u64, (v >> 32u64).to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    read_u32_le(data, off).to_u64() | (read_u32_le(data, off + 4u64).to_u64() << 32u64)
+}
+
+/// Encode persistent cross-run stats into a fixed 32-byte versioned binary snapshot
+/// (`HEMO` magic + v1 + best_score + best_wave + total_kills + runs_played + flags).
+@budget(max_heap_allocs: 0)
+pub fn Game.encode_snapshot(g: Game, mut out: [u8]) -> u64 {
+    if out.len() < SNAPSHOT_LEN { return SNAPSHOT_LEN }
+    out[0u64] = 0x48u8 // 'H'
+    out[1u64] = 0x45u8 // 'E'
+    out[2u64] = 0x4Du8 // 'M'
+    out[3u64] = 0x4Fu8 // 'O'
+    write_u32_le(mut out, 4u64, 1u32)
+    write_u64_le(mut out, 8u64, g.stats.best_score)
+    write_u32_le(mut out, 16u64, g.stats.best_wave)
+    write_u32_le(mut out, 20u64, g.stats.runs_played)
+    write_u64_le(mut out, 24u64, (g.stats.total_kills & 0x7FFF_FFFF_FFFF_FFFFu64) | (if g.stats.muted { 0x8000_0000_0000_0000u64 } else { 0u64 }))
+    SNAPSHOT_LEN
+}
+
+/// Decode a 32-byte binary snapshot into `g.stats`. Ignores corrupt or wrong-version payloads safely.
+@budget(max_heap_allocs: 0)
+pub fn Game.load_snapshot(mut g: Game, data: [u8]) -> bool {
+    if data.len() < SNAPSHOT_LEN { return false }
+    if data[0u64] != 0x48u8 || data[1u64] != 0x45u8 || data[2u64] != 0x4Du8 || data[3u64] != 0x4Fu8 {
+        return false
+    }
+    if read_u32_le(data, 4u64) != 1u32 { return false }
+    g.stats.best_score = read_u64_le(data, 8u64)
+    g.stats.best_wave = read_u32_le(data, 16u64)
+    g.stats.runs_played = read_u32_le(data, 20u64)
+    let packed = read_u64_le(data, 24u64)
+    g.stats.total_kills = packed & 0x7FFF_FFFF_FFFF_FFFFu64
+    g.stats.muted = (packed & 0x8000_0000_0000_0000u64) != 0u64
+    true
+}
+
+/// Drain the accumulated sound-event bitmask (returns 0 if muted).
+@budget(max_heap_allocs: 0)
+pub fn Game.take_sfx(mut g: Game) -> u32 {
+    let m = g.sfx_mask
+    g.sfx_mask = 0u32
+    if g.stats.muted { 0u32 } else { m }
+}

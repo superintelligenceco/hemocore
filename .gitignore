@@ -1,0 +1,8 @@
+.build/
+.blood/
+dist/
+*.wasm
+*.a
+*.so
+*.o
+.DS_Store

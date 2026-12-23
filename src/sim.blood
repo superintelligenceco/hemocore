@@ -1,0 +1,1038 @@
+/// Fixed-timestep 60fps simulation engine for HEMOCORE (zero heap allocations per tick).
+namespace hemocore
+
+priv const DT: f32 = 0.01666667
+priv const TAU: f32 = 6.2831853
+priv const MARGIN: f32 = 20.0
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn safe_inv_len(dx: f32, dy: f32) -> (f32, f32, f32) {
+    let d2 = dx * dx + dy * dy
+    if d2 <= 0.0001 { return (0.0, -1.0, 0.0) }
+    let d = std.f32.sqrt(d2)
+    (dx / d, dy / d, d)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_sfx(mut g: Game, bits: u32) {
+    g.sfx_mask = g.sfx_mask | bits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn add_shake(mut g: Game, mag: f32, dur: f32) {
+    if mag > g.shake_mag { g.shake_mag = mag }
+    if dur > g.shake_t { g.shake_t = dur }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spawn_ring(mut g: Game, x: f32, y: f32, start_r: f32, max_r: f32, dur: f32, color_rgb: u32) {
+    for i in 0u64..MAX_RINGS {
+        if !g.rings[i].active {
+            g.rings[i] = Ring {
+                active: true,
+                x,
+                y,
+                radius: start_r,
+                max_radius: max_r,
+                life: dur,
+                max_life: dur,
+                color_rgb,
+            }
+            return
+        }
+    }
+    // Overwrite oldest slot if full
+    g.rings[0u64] = Ring {
+        active: true, x, y, radius: start_r, max_radius: max_r, life: dur, max_life: dur, color_rgb,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spawn_particles(mut g: Game, x: f32, y: f32, count: u64, speed: f32, size: f32, color_rgb: u32) {
+    let spawned = 0u64
+    for i in 0u64..MAX_PARTICLES {
+        if spawned >= count { return }
+        if !g.particles[i].active {
+            let ang = g.rng_range(0.0, TAU)
+            let spd = g.rng_range(speed * 0.45, speed * 1.15)
+            let (s, c) = std.f32.sin_cos(ang)
+            let life = g.rng_range(0.22, 0.48)
+            g.particles[i] = Particle {
+                active: true,
+                x,
+                y,
+                vx: c * spd,
+                vy: s * spd,
+                size: g.rng_range(size * 0.7, size * 1.3),
+                life,
+                max_life: life,
+                color_rgb,
+            }
+            spawned = spawned + 1u64
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spawn_orb(mut g: Game, x: f32, y: f32, value: u32, is_heal: bool) {
+    for i in 0u64..MAX_ORBS {
+        if !g.orbs[i].active {
+            let ang = g.rng_range(0.0, TAU)
+            let (s, c) = std.f32.sin_cos(ang)
+            g.orbs[i] = Orb {
+                active: true,
+                is_heal,
+                x,
+                y,
+                vx: c * 52.0,
+                vy: s * 52.0,
+                value,
+                life: 16.0,
+            }
+            return
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spawn_player_bullet(mut g: Game, x: f32, y: f32, vx: f32, vy: f32, damage: f32, pierce: u8) {
+    for i in 0u64..MAX_BULLETS {
+        if !g.bullets[i].active {
+            g.bullets[i] = Bullet {
+                active: true,
+                x,
+                y,
+                vx,
+                vy,
+                damage,
+                pierce_left: pierce,
+                life: 1.5,
+                radius: if pierce > 0u8 { 5.5 } else { 4.5 },
+            }
+            return
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spawn_enemy_bullet(mut g: Game, x: f32, y: f32, vx: f32, vy: f32, radius: f32) {
+    for i in 0u64..MAX_EBULLETS {
+        if !g.ebullets[i].active {
+            g.ebullets[i] = EnemyBullet {
+                active: true,
+                x,
+                y,
+                vx,
+                vy,
+                radius,
+                life: 4.0,
+            }
+            return
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spawn_enemy_at(mut g: Game, kind: EnemyKind, x: f32, y: f32) {
+    let wave_scale = 1.0 + (g.wave - 1u32).to_f32() * 0.22
+    for i in 0u64..MAX_ENEMIES {
+        if !g.enemies[i].active {
+            let e = match kind {
+                .Swarmer => Enemy {
+                    active: true, kind, x, y,
+                    hp: 14.0 * wave_scale, max_hp: 14.0 * wave_scale,
+                    radius: 11.0, fire_cd: 0.0, xp_value: 12u32, score_value: 30u32,
+                }
+                .Sniper => Enemy {
+                    active: true, kind, x, y,
+                    hp: 24.0 * wave_scale, max_hp: 24.0 * wave_scale,
+                    radius: 13.0, fire_cd: 1.35, xp_value: 20u32, score_value: 65u32,
+                }
+                .Splitter => Enemy {
+                    active: true, kind, x, y,
+                    hp: 34.0 * wave_scale, max_hp: 34.0 * wave_scale,
+                    radius: 15.0, fire_cd: 0.0, xp_value: 22u32, score_value: 80u32,
+                }
+                .MiniSplit => Enemy {
+                    active: true, kind, x, y,
+                    hp: 9.0 * wave_scale, max_hp: 9.0 * wave_scale,
+                    radius: 8.5, fire_cd: 0.0, xp_value: 8u32, score_value: 20u32,
+                }
+                .Charger => Enemy {
+                    active: true, kind, x, y,
+                    hp: 28.0 * wave_scale, max_hp: 28.0 * wave_scale,
+                    radius: 13.0, fire_cd: 1.4, xp_value: 24u32, score_value: 85u32,
+                }
+                .Boss => Enemy {
+                    active: true, kind, x, y,
+                    hp: 280.0 * wave_scale, max_hp: 280.0 * wave_scale,
+                    radius: 28.0, fire_cd: 1.1, xp_value: 120u32, score_value: 750u32,
+                }
+            }
+            g.enemies[i] = e
+            return
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pick_edge_spawn(mut g: Game) -> (f32, f32) {
+    let edge = g.rng_next() % 4u64
+    let w = g.arena_w
+    let h = g.arena_h
+    match edge {
+        0u64 => (g.rng_range(24.0, w - 24.0), -18.0)
+        1u64 => (w + 18.0, g.rng_range(48.0, h - 48.0))
+        2u64 => (g.rng_range(24.0, w - 24.0), h + 18.0)
+        _ => (-18.0, g.rng_range(48.0, h - 48.0))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Game.start_run(mut g: Game) {
+    g.phase = Phase.Playing
+    g.px = g.arena_w * 0.5
+    g.py = g.arena_h * 0.62
+    g.target_x = g.px
+    g.target_y = g.py
+    g.dragging = false
+    g.hp = 5u8
+    g.max_hp = 5u8
+    g.invuln_t = 1.0
+    g.fire_cd = 0.15
+    g.orbit_angle = 0.0
+    g.mine_cd = 1.2
+    g.nova_charge = 45.0
+
+    g.score = 0u64
+    g.kills = 0u32
+    g.level = 1u32
+    g.xp = 0u32
+    g.xp_next = 50u32
+    g.wave = 1u32
+    g.wave_timer = 0.0
+    g.wave_banner_t = 2.1
+    g.spawn_cd = 0.5
+    g.boss_spawned_wave = 0u32
+    g.combo = 1u32
+    g.combo_t = 0.0
+    g.new_best = false
+
+    g.shake_t = 0.0
+    g.shake_mag = 0.0
+    g.flash_alpha = 0.0
+    g.upgrades = Upgrades {}
+
+    for i in 0u64..MAX_ENEMIES { g.enemies[i].active = false }
+    for i in 0u64..MAX_BULLETS { g.bullets[i].active = false }
+    for i in 0u64..MAX_EBULLETS { g.ebullets[i].active = false }
+    for i in 0u64..MAX_ORBS { g.orbs[i].active = false }
+    for i in 0u64..MAX_PARTICLES { g.particles[i].active = false }
+    for i in 0u64..MAX_RINGS { g.rings[i].active = false }
+    for i in 0u64..MAX_MINES { g.mines[i].active = false }
+
+    g.stats.runs_played = g.stats.runs_played + 1u32
+    g.dirty_snapshot = true
+
+    // Mix run count into RNG for fresh enemy layouts while keeping test runs deterministic
+    g.rng = g.rng ^ (g.stats.runs_played.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15u64))
+    spawn_ring(mut g, g.px, g.py, 10.0, 120.0, 0.45, 0xFF1E4Bu32)
+    emit_sfx(mut g, SFX_NOVA)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn roll_upgrade_choices(mut g: Game) {
+    let a = g.rng_next() % 8u64
+    let b = (a + 1u64 + (g.rng_next() % 7u64)) % 8u64
+    let c = (b + 1u64 + (g.rng_next() % 6u64)) % 8u64
+    if c == a { c = (c + 1u64) % 8u64 }
+    if c == b { c = (c + 1u64) % 8u64 }
+    g.choices[0u64] = upgrade_from_index(a)
+    g.choices[1u64] = upgrade_from_index(b)
+    g.choices[2u64] = upgrade_from_index(c)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Game.apply_upgrade(mut g: Game, slot: u8) {
+    if !(g.phase is Phase.LevelUp) { return }
+    let idx = if slot >= 3u8 { 0u64 } else { slot.to_u64() }
+    let id = g.choices[idx]
+    match id {
+        .TwinVolley => { if g.upgrades.volley < 5u8 { g.upgrades.volley = g.upgrades.volley + 1u8 } }
+        .OrbitBlades => { if g.upgrades.orbit_blades < 4u8 { g.upgrades.orbit_blades = g.upgrades.orbit_blades + 1u8 } }
+        .Overclock => { if g.upgrades.overclock < 6u8 { g.upgrades.overclock = g.upgrades.overclock + 1u8 } }
+        .Piercing => { if g.upgrades.piercing < 5u8 { g.upgrades.piercing = g.upgrades.piercing + 1u8 } }
+        .MagnetCore => { if g.upgrades.magnet < 5u8 { g.upgrades.magnet = g.upgrades.magnet + 1u8 } }
+        .NovaCharge => {
+            if g.upgrades.nova_charge < 5u8 { g.upgrades.nova_charge = g.upgrades.nova_charge + 1u8 }
+            g.nova_charge = clamp_f32(g.nova_charge + 35.0, 0.0, 100.0)
+        }
+        .VampireLeech => {
+            if g.upgrades.vampire < 5u8 { g.upgrades.vampire = g.upgrades.vampire + 1u8 }
+            if g.max_hp < 8u8 { g.max_hp = g.max_hp + 1u8 }
+            if g.hp < g.max_hp { g.hp = g.hp + 1u8 }
+            g.invuln_t = 1.2
+            emit_sfx(mut g, SFX_HEAL)
+        }
+        .ShockMines => { if g.upgrades.mines < 4u8 { g.upgrades.mines = g.upgrades.mines + 1u8 } }
+    }
+    g.phase = Phase.Playing
+    g.dragging = false
+    spawn_ring(mut g, g.px, g.py, 14.0, 130.0, 0.35, upgrade_accent(id))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kill_enemy(mut g: Game, i: u64) {
+    let e = g.enemies[i]
+    g.enemies[i].active = false
+    g.kills = g.kills + 1u32
+    g.stats.total_kills = g.stats.total_kills + 1u64
+
+    // Combo escalation
+    g.combo_t = 2.6
+    if g.combo < 12u32 { g.combo = g.combo + 1u32 }
+    let pts = (e.score_value * g.combo).to_u64()
+    g.score = g.score + pts
+    if g.score > g.stats.best_score {
+        g.stats.best_score = g.score
+        g.new_best = true
+        g.dirty_snapshot = true
+    }
+
+    // Charge Overdrive Nova
+    let nova_gain = (if e.kind is EnemyKind.Boss { 40.0 } else { 5.5 })
+        * (1.0 + g.upgrades.nova_charge.to_f32() * 0.35)
+    g.nova_charge = clamp_f32(g.nova_charge + nova_gain, 0.0, 100.0)
+
+    // VFX & SFX
+    let color = match e.kind {
+        .Swarmer => 0xFF4757u32
+        .Sniper => 0x00E5FFu32
+        .Splitter => 0xB54DFFu32
+        .MiniSplit => 0xD28AFFu32
+        .Charger => 0xFFB800u32
+        .Boss => 0xFF1E4Bu32
+    }
+    let burst = if e.kind is EnemyKind.Boss { 20u64 } else { 7u64 }
+    spawn_particles(mut g, e.x, e.y, burst, if e.kind is EnemyKind.Boss { 240.0 } else { 145.0 }, 4.5, color)
+    spawn_ring(mut g, e.x, e.y, e.radius, if e.kind is EnemyKind.Boss { 210.0 } else { 52.0 }, 0.32, color)
+    emit_sfx(mut g, SFX_KILL)
+
+    if e.kind is EnemyKind.Boss {
+        add_shake(mut g, 12.0, 0.4)
+        g.flash_alpha = 0.45
+        // Boss XP shower + guaranteed heal
+        spawn_orb(mut g, e.x, e.y, 1u32, true)
+        for k in 0u64..8u64 {
+            let ox = e.x + g.rng_range(-24.0, 24.0)
+            let oy = e.y + g.rng_range(-24.0, 24.0)
+            spawn_orb(mut g, ox, oy, 18u32, false)
+        }
+    } else {
+        spawn_orb(mut g, e.x, e.y, e.xp_value, false)
+        if g.hp < g.max_hp && (g.rng_next() % 28u64) == 0u64 {
+            spawn_orb(mut g, e.x + 6.0, e.y - 6.0, 1u32, true)
+        }
+    }
+
+    // Splitter bursts into 3 fast mini-splitters
+    if e.kind is EnemyKind.Splitter {
+        for s in 0u64..3u64 {
+            let ang = s.to_f32() * (TAU / 3.0)
+            let (sn, cs) = std.f32.sin_cos(ang)
+            spawn_enemy_at(mut g, EnemyKind.MiniSplit, e.x + cs * 14.0, e.y + sn * 14.0)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn damage_enemy(mut g: Game, i: u64, dmg: f32) {
+    if !g.enemies[i].active { return }
+    g.enemies[i].hp = g.enemies[i].hp - dmg
+    g.enemies[i].flash_t = 0.09
+    if g.enemies[i].hp <= 0.0 {
+        kill_enemy(mut g, i)
+    } else {
+        emit_sfx(mut g, SFX_HIT)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hurt_player(mut g: Game) {
+    if g.invuln_t > 0.0 || !(g.phase is Phase.Playing) { return }
+    if g.hp > 0u8 { g.hp = g.hp - 1u8 }
+    g.invuln_t = 1.25
+    g.combo = 1u32
+    g.combo_t = 0.0
+    add_shake(mut g, 10.0, 0.32)
+    g.flash_alpha = 0.55
+    spawn_ring(mut g, g.px, g.py, 12.0, 110.0, 0.35, 0xFF1E4Bu32)
+    spawn_particles(mut g, g.px, g.py, 10u64, 170.0, 5.0, 0xFF1E4Bu32)
+
+    if g.hp == 0u8 {
+        g.phase = Phase.GameOver
+        g.dragging = false
+        if g.score > g.stats.best_score {
+            g.stats.best_score = g.score
+            g.new_best = true
+        }
+        if g.wave > g.stats.best_wave {
+            g.stats.best_wave = g.wave
+        }
+        g.dirty_snapshot = true
+        emit_sfx(mut g, SFX_GAME_OVER)
+    } else {
+        emit_sfx(mut g, SFX_PLAYER_HIT)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Game.trigger_nova(mut g: Game) -> bool {
+    if !(g.phase is Phase.Playing) || g.nova_charge < 99.9 { return false }
+    g.nova_charge = 0.0
+    let blast_r = 220.0 + g.upgrades.nova_charge.to_f32() * 35.0
+    let blast_dmg = 42.0 + g.wave.to_f32() * 11.0 + g.upgrades.nova_charge.to_f32() * 18.0
+    g.invuln_t = if g.invuln_t < 0.7 { 0.7 } else { g.invuln_t }
+    add_shake(mut g, 11.0, 0.36)
+    g.flash_alpha = 0.38
+    spawn_ring(mut g, g.px, g.py, 16.0, blast_r, 0.48, 0xFF1E4Bu32)
+    spawn_ring(mut g, g.px, g.py, 8.0, blast_r * 0.75, 0.38, 0x00E5FFu32)
+    spawn_particles(mut g, g.px, g.py, 16u64, 240.0, 5.5, 0xFF3366u32)
+    emit_sfx(mut g, SFX_NOVA)
+
+    // Vaporize all enemy projectiles on screen
+    for i in 0u64..MAX_EBULLETS {
+        if g.ebullets[i].active {
+            spawn_particles(mut g, g.ebullets[i].x, g.ebullets[i].y, 2u64, 70.0, 3.0, 0xFF6B81u32)
+            g.ebullets[i].active = false
+        }
+    }
+
+    // Damage & knock back every enemy inside blast radius
+    let r2 = blast_r * blast_r
+    for i in 0u64..MAX_ENEMIES {
+        if g.enemies[i].active {
+            let dx = g.enemies[i].x - g.px
+            let dy = g.enemies[i].y - g.py
+            if dx * dx + dy * dy <= r2 {
+                let (nx, ny, _) = safe_inv_len(dx, dy)
+                g.enemies[i].x = clamp_f32(g.enemies[i].x + nx * 42.0, 12.0, g.arena_w - 12.0)
+                g.enemies[i].y = clamp_f32(g.enemies[i].y + ny * 42.0, 12.0, g.arena_h - 12.0)
+                damage_enemy(mut g, i, blast_dmg)
+            }
+        }
+    }
+    // Nova kills should not self-refund into an infinite Nova loop.
+    g.nova_charge = 0.0
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fire_auto_weapon(mut g: Game) {
+    // Find nearest active enemy
+    let best_d2: f32 = 1.0e12
+    let tx = g.px
+    let ty = g.py - 100.0
+    let found = false
+    for i in 0u64..MAX_ENEMIES {
+        if g.enemies[i].active {
+            let dx = g.enemies[i].x - g.px
+            let dy = g.enemies[i].y - g.py
+            let d2 = dx * dx + dy * dy
+            if d2 < best_d2 {
+                best_d2 = d2
+                tx = g.enemies[i].x
+                ty = g.enemies[i].y
+                found = true
+            }
+        }
+    }
+    if !found { return }
+
+    let (dx, dy, _) = safe_inv_len(tx - g.px, ty - g.py)
+    let count = (1u8 + g.upgrades.volley).to_u64()
+    let spd = 460.0 + g.upgrades.overclock.to_f32() * 35.0
+    let dmg = 11.0 * (1.0 + g.upgrades.piercing.to_f32() * 0.25)
+    let pierce = g.upgrades.piercing
+
+    let base_spread: f32 = 0.14
+    let half = (count - 1u64).to_f32() * 0.5
+    for k in 0u64..count {
+        let ang = (k.to_f32() - half) * base_spread
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let rx = dx * ca - dy * sa
+        let ry = dx * sa + dy * ca
+        spawn_player_bullet(
+            mut g,
+            g.px + rx * (PLAYER_RADIUS + 4.0),
+            g.py + ry * (PLAYER_RADIUS + 4.0),
+            rx * spd,
+            ry * spd,
+            dmg,
+            pierce,
+        )
+    }
+    emit_sfx(mut g, SFX_SHOOT)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_wave_director(mut g: Game) {
+    g.wave_timer = g.wave_timer + DT
+    if g.wave_banner_t > 0.0 {
+        g.wave_banner_t = clamp_f32(g.wave_banner_t - DT, 0.0, 10.0)
+    }
+
+    // Advance wave every 18 seconds
+    let wave_len: f32 = 18.0
+    if g.wave_timer >= wave_len {
+        g.wave_timer = g.wave_timer - wave_len
+        g.wave = g.wave + 1u32
+        g.wave_banner_t = 2.4
+        if g.wave > g.stats.best_wave {
+            g.stats.best_wave = g.wave
+            g.dirty_snapshot = true
+        }
+    }
+
+    // Spawn Dreadnought Boss on waves 5, 10, 15, ...
+    if (g.wave % 5u32) == 0u32 && g.boss_spawned_wave != g.wave {
+        g.boss_spawned_wave = g.wave
+        spawn_enemy_at(mut g, EnemyKind.Boss, g.arena_w * 0.5, -34.0)
+        spawn_ring(mut g, g.arena_w * 0.5, 48.0, 16.0, 170.0, 0.65, 0xFF1E4Bu32)
+        add_shake(mut g, 7.0, 0.35)
+        emit_sfx(mut g, SFX_BOSS)
+    }
+
+    g.spawn_cd = g.spawn_cd - DT
+    if g.spawn_cd <= 0.0 {
+        let base_interval = clamp_f32(1.18 - g.wave.to_f32() * 0.075, 0.30, 1.2)
+        g.spawn_cd = base_interval
+        let (sx, sy) = pick_edge_spawn(mut g)
+        let roll = g.rng_next() % 100u64
+        let kind = if g.wave >= 4u32 && roll < 18u64 {
+            EnemyKind.Charger
+        } else if g.wave >= 3u32 && roll < 36u64 {
+            EnemyKind.Splitter
+        } else if g.wave >= 2u32 && roll < 58u64 {
+            EnemyKind.Sniper
+        } else {
+            EnemyKind.Swarmer
+        }
+        spawn_enemy_at(mut g, kind, sx, sy)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_enemies(mut g: Game) {
+    for i in 0u64..MAX_ENEMIES {
+        if !g.enemies[i].active { continue }
+        if g.enemies[i].flash_t > 0.0 {
+            g.enemies[i].flash_t = clamp_f32(g.enemies[i].flash_t - DT, 0.0, 1.0)
+        }
+        g.enemies[i].phase_t = g.enemies[i].phase_t + DT
+        let dx = g.px - g.enemies[i].x
+        let dy = g.py - g.enemies[i].y
+        let (nx, ny, dist) = safe_inv_len(dx, dy)
+        let w_spd = 1.0 + (g.wave - 1u32).to_f32() * 0.04
+
+        match g.enemies[i].kind {
+            .Swarmer => {
+                let spd = 88.0 * w_spd
+                g.enemies[i].vx = nx * spd
+                g.enemies[i].vy = ny * spd
+            }
+            .MiniSplit => {
+                let spd = 122.0 * w_spd
+                g.enemies[i].vx = nx * spd
+                g.enemies[i].vy = ny * spd
+            }
+            .Splitter => {
+                let spd = 56.0 * w_spd
+                g.enemies[i].vx = nx * spd
+                g.enemies[i].vy = ny * spd
+            }
+            .Sniper => {
+                let spd = 62.0 * w_spd
+                if dist > 165.0 {
+                    g.enemies[i].vx = nx * spd
+                    g.enemies[i].vy = ny * spd
+                } else if dist < 110.0 {
+                    g.enemies[i].vx = -nx * spd * 0.7
+                    g.enemies[i].vy = -ny * spd * 0.7
+                } else {
+                    g.enemies[i].vx = -ny * spd * 0.55
+                    g.enemies[i].vy = nx * spd * 0.55
+                }
+                g.enemies[i].fire_cd = g.enemies[i].fire_cd - DT
+                if g.enemies[i].fire_cd <= 0.0 {
+                    g.enemies[i].fire_cd = clamp_f32(2.05 - g.wave.to_f32() * 0.05, 1.15, 2.2)
+                    spawn_enemy_bullet(mut g, g.enemies[i].x, g.enemies[i].y, nx * 175.0, ny * 175.0, 5.5)
+                }
+            }
+            .Charger => {
+                g.enemies[i].fire_cd = g.enemies[i].fire_cd - DT
+                if g.enemies[i].fire_cd <= 0.0 {
+                    // Launch high-speed dash
+                    g.enemies[i].vx = nx * 275.0
+                    g.enemies[i].vy = ny * 275.0
+                    g.enemies[i].fire_cd = 1.9
+                } else if g.enemies[i].fire_cd < 1.25 {
+                    // Slow tracking before next dash
+                    g.enemies[i].vx = g.enemies[i].vx * 0.90 + nx * 45.0 * 0.10
+                    g.enemies[i].vy = g.enemies[i].vy * 0.90 + ny * 45.0 * 0.10
+                }
+            }
+            .Boss => {
+                // Hover in upper third & sweep horizontally while firing radial spirals
+                let desired_y: f32 = 128.0
+                let sweep_x = g.arena_w * 0.5 + std.f32.sin(g.enemies[i].phase_t * 0.9) * (g.arena_w * 0.30)
+                g.enemies[i].vx = (sweep_x - g.enemies[i].x) * 2.2
+                g.enemies[i].vy = (desired_y - g.enemies[i].y) * 2.2
+                g.enemies[i].fire_cd = g.enemies[i].fire_cd - DT
+                if g.enemies[i].fire_cd <= 0.0 {
+                    g.enemies[i].fire_cd = 0.85
+                    let spokes = 8u64
+                    let base = g.enemies[i].phase_t * 1.4
+                    for k in 0u64..spokes {
+                        let a = base + k.to_f32() * (TAU / spokes.to_f32())
+                        let (sa, ca) = std.f32.sin_cos(a)
+                        spawn_enemy_bullet(mut g, g.enemies[i].x, g.enemies[i].y, ca * 155.0, sa * 155.0, 6.0)
+                    }
+                }
+            }
+        }
+
+        g.enemies[i].x = g.enemies[i].x + g.enemies[i].vx * DT
+        g.enemies[i].y = g.enemies[i].y + g.enemies[i].vy * DT
+
+        // Player contact check
+        let cdx = g.enemies[i].x - g.px
+        let cdy = g.enemies[i].y - g.py
+        let hit_r = g.enemies[i].radius + PLAYER_RADIUS - 2.0
+        if cdx * cdx + cdy * cdy <= hit_r * hit_r {
+            hurt_player(mut g)
+            if !(g.phase is Phase.Playing) { return }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_orbit_blades(mut g: Game) {
+    let n = g.upgrades.orbit_blades.to_u64()
+    if n == 0u64 { return }
+    g.orbit_angle = g.orbit_angle + DT * (3.6 + g.upgrades.overclock.to_f32() * 0.25)
+    if g.orbit_angle > TAU { g.orbit_angle = g.orbit_angle - TAU }
+    let orbit_r: f32 = 46.0
+    let blade_r: f32 = 8.5
+    let blade_dps = (46.0 + g.upgrades.orbit_blades.to_f32() * 14.0) * DT
+
+    for b in 0u64..n {
+        let ang = g.orbit_angle + b.to_f32() * (TAU / n.to_f32())
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let bx = g.px + ca * orbit_r
+        let by = g.py + sa * orbit_r
+        for i in 0u64..MAX_ENEMIES {
+            if g.enemies[i].active {
+                let dx = g.enemies[i].x - bx
+                let dy = g.enemies[i].y - by
+                let hr = g.enemies[i].radius + blade_r
+                if dx * dx + dy * dy <= hr * hr {
+                    damage_enemy(mut g, i, blade_dps)
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_mines(mut g: Game) {
+    if g.upgrades.mines > 0u8 {
+        g.mine_cd = g.mine_cd - DT
+        if g.mine_cd <= 0.0 {
+            g.mine_cd = clamp_f32(2.3 - g.upgrades.mines.to_f32() * 0.35, 0.75, 2.5)
+            for i in 0u64..MAX_MINES {
+                if !g.mines[i].active {
+                    g.mines[i] = Mine { active: true, x: g.px, y: g.py, life: 6.5, arm_t: 0.35 }
+                    break
+                }
+            }
+        }
+    }
+
+    for i in 0u64..MAX_MINES {
+        if !g.mines[i].active { continue }
+        g.mines[i].life = g.mines[i].life - DT
+        if g.mines[i].arm_t > 0.0 { g.mines[i].arm_t = g.mines[i].arm_t - DT }
+        if g.mines[i].life <= 0.0 {
+            g.mines[i].active = false
+            continue
+        }
+        if g.mines[i].arm_t > 0.0 { continue }
+
+        let triggered = for e in 0u64..MAX_ENEMIES {
+            if g.enemies[e].active {
+                let dx = g.enemies[e].x - g.mines[i].x
+                let dy = g.enemies[e].y - g.mines[i].y
+                let tr = g.enemies[e].radius + 20.0
+                if dx * dx + dy * dy <= tr * tr {
+                    break true
+                }
+            }
+        } else { false }
+        if triggered {
+            let mx = g.mines[i].x
+            let my = g.mines[i].y
+            g.mines[i].active = false
+            let blast_r: f32 = 64.0 + g.upgrades.mines.to_f32() * 10.0
+            let dmg = 26.0 + g.upgrades.mines.to_f32() * 12.0
+            spawn_ring(mut g, mx, my, 8.0, blast_r, 0.30, 0xFF4757u32)
+            spawn_particles(mut g, mx, my, 8u64, 150.0, 4.0, 0xFFB800u32)
+            let br2 = blast_r * blast_r
+            for e in 0u64..MAX_ENEMIES {
+                if g.enemies[e].active {
+                    let dx = g.enemies[e].x - mx
+                    let dy = g.enemies[e].y - my
+                    if dx * dx + dy * dy <= br2 {
+                        damage_enemy(mut g, e, dmg)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_bullets(mut g: Game) {
+    for i in 0u64..MAX_BULLETS {
+        if !g.bullets[i].active { continue }
+        g.bullets[i].x = g.bullets[i].x + g.bullets[i].vx * DT
+        g.bullets[i].y = g.bullets[i].y + g.bullets[i].vy * DT
+        g.bullets[i].life = g.bullets[i].life - DT
+        if g.bullets[i].life <= 0.0
+            || g.bullets[i].x < -24.0
+            || g.bullets[i].x > g.arena_w + 24.0
+            || g.bullets[i].y < -24.0
+            || g.bullets[i].y > g.arena_h + 24.0
+        {
+            g.bullets[i].active = false
+            continue
+        }
+
+        for e in 0u64..MAX_ENEMIES {
+            if !g.enemies[e].active { continue }
+            let dx = g.enemies[e].x - g.bullets[i].x
+            let dy = g.enemies[e].y - g.bullets[i].y
+            let hr = g.enemies[e].radius + g.bullets[i].radius
+            if dx * dx + dy * dy <= hr * hr {
+                damage_enemy(mut g, e, g.bullets[i].damage)
+                if g.bullets[i].pierce_left > 0u8 {
+                    g.bullets[i].pierce_left = g.bullets[i].pierce_left - 1u8
+                } else {
+                    g.bullets[i].active = false
+                    break
+                }
+            }
+        }
+    }
+
+    for i in 0u64..MAX_EBULLETS {
+        if !g.ebullets[i].active { continue }
+        g.ebullets[i].x = g.ebullets[i].x + g.ebullets[i].vx * DT
+        g.ebullets[i].y = g.ebullets[i].y + g.ebullets[i].vy * DT
+        g.ebullets[i].life = g.ebullets[i].life - DT
+        if g.ebullets[i].life <= 0.0
+            || g.ebullets[i].x < -24.0
+            || g.ebullets[i].x > g.arena_w + 24.0
+            || g.ebullets[i].y < -24.0
+            || g.ebullets[i].y > g.arena_h + 24.0
+        {
+            g.ebullets[i].active = false
+            continue
+        }
+        let dx = g.ebullets[i].x - g.px
+        let dy = g.ebullets[i].y - g.py
+        let hr = g.ebullets[i].radius + PLAYER_RADIUS - 3.0
+        if dx * dx + dy * dy <= hr * hr {
+            g.ebullets[i].active = false
+            hurt_player(mut g)
+            if !(g.phase is Phase.Playing) { return }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_orbs(mut g: Game) {
+    let magnet_r = 92.0 * (1.0 + g.upgrades.magnet.to_f32() * 0.55)
+    let magnet_r2 = magnet_r * magnet_r
+    let pull_spd = 310.0 + g.upgrades.magnet.to_f32() * 70.0
+
+    for i in 0u64..MAX_ORBS {
+        if !g.orbs[i].active { continue }
+        g.orbs[i].life = g.orbs[i].life - DT
+        if g.orbs[i].life <= 0.0 {
+            g.orbs[i].active = false
+            continue
+        }
+        let dx = g.px - g.orbs[i].x
+        let dy = g.py - g.orbs[i].y
+        let d2 = dx * dx + dy * dy
+        if d2 <= magnet_r2 {
+            let (nx, ny, _) = safe_inv_len(dx, dy)
+            g.orbs[i].vx = nx * pull_spd
+            g.orbs[i].vy = ny * pull_spd
+        } else {
+            g.orbs[i].vx = g.orbs[i].vx * 0.90
+            g.orbs[i].vy = g.orbs[i].vy * 0.90
+        }
+        g.orbs[i].x = clamp_f32(g.orbs[i].x + g.orbs[i].vx * DT, 10.0, g.arena_w - 10.0)
+        g.orbs[i].y = clamp_f32(g.orbs[i].y + g.orbs[i].vy * DT, 10.0, g.arena_h - 10.0)
+
+        let pdx = g.px - g.orbs[i].x
+        let pdy = g.py - g.orbs[i].y
+        if pdx * pdx + pdy * pdy <= 22.0 * 22.0 {
+            let heal = g.orbs[i].is_heal
+            let val = g.orbs[i].value
+            g.orbs[i].active = false
+            if heal {
+                if g.hp < g.max_hp { g.hp = g.hp + 1u8 }
+                spawn_ring(mut g, g.px, g.py, 10.0, 56.0, 0.28, 0x10E88Au32)
+                emit_sfx(mut g, SFX_HEAL)
+            } else {
+                g.xp = g.xp + val
+                g.score = g.score + (val * g.combo).to_u64()
+                if g.score > g.stats.best_score {
+                    g.stats.best_score = g.score
+                    g.new_best = true
+                    g.dirty_snapshot = true
+                }
+                emit_sfx(mut g, SFX_XP)
+                if g.xp >= g.xp_next {
+                    g.xp = g.xp - g.xp_next
+                    g.level = g.level + 1u32
+                    g.xp_next = g.xp_next + 28u32 + g.level * 12u32
+                    roll_upgrade_choices(mut g)
+                    g.phase = Phase.LevelUp
+                    g.dragging = false
+                    spawn_ring(mut g, g.px, g.py, 12.0, 150.0, 0.45, 0xFFB800u32)
+                    emit_sfx(mut g, SFX_LEVEL_UP)
+                    return
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_fx(mut g: Game) {
+    if g.shake_t > 0.0 {
+        g.shake_t = clamp_f32(g.shake_t - DT, 0.0, 2.0)
+        if g.shake_t <= 0.0 { g.shake_mag = 0.0 }
+    }
+    if g.flash_alpha > 0.0 {
+        g.flash_alpha = clamp_f32(g.flash_alpha - DT * 1.9, 0.0, 1.0)
+    }
+
+    for i in 0u64..MAX_PARTICLES {
+        if !g.particles[i].active { continue }
+        g.particles[i].life = g.particles[i].life - DT
+        if g.particles[i].life <= 0.0 {
+            g.particles[i].active = false
+        } else {
+            g.particles[i].x = g.particles[i].x + g.particles[i].vx * DT
+            g.particles[i].y = g.particles[i].y + g.particles[i].vy * DT
+            g.particles[i].vx = g.particles[i].vx * 0.93
+            g.particles[i].vy = g.particles[i].vy * 0.93
+        }
+    }
+
+    for i in 0u64..MAX_RINGS {
+        if !g.rings[i].active { continue }
+        g.rings[i].life = g.rings[i].life - DT
+        if g.rings[i].life <= 0.0 {
+            g.rings[i].active = false
+        } else {
+            let p = 1.0 - (g.rings[i].life / g.rings[i].max_life)
+            g.rings[i].radius = g.rings[i].radius + (g.rings[i].max_radius - g.rings[i].radius) * (0.18 + p * 0.14)
+        }
+    }
+}
+
+/// Advance the entire game by one fixed 60Hz tick (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn Game.step_tick(mut g: Game) {
+    g.time_s = g.time_s + DT
+    g.tick_count = g.tick_count + 1u64
+    if g.last_tap_age < 10.0 { g.last_tap_age = g.last_tap_age + DT }
+
+    if !(g.phase is Phase.Playing) {
+        step_fx(mut g)
+        return
+    }
+
+    // Smoothly track finger / target position
+    let lerp: f32 = 0.32
+    g.px = clamp_f32(g.px + (g.target_x - g.px) * lerp, MARGIN, g.arena_w - MARGIN)
+    g.py = clamp_f32(g.py + (g.target_y - g.py) * lerp, MARGIN, g.arena_h - MARGIN)
+
+    if g.invuln_t > 0.0 {
+        g.invuln_t = clamp_f32(g.invuln_t - DT, 0.0, 5.0)
+    }
+    if g.combo_t > 0.0 {
+        g.combo_t = g.combo_t - DT
+        if g.combo_t <= 0.0 {
+            g.combo = 1u32
+            g.combo_t = 0.0
+        }
+    }
+
+    // Passive Overdrive Nova trickle
+    let passive_nova = 1.6 * (1.0 + g.upgrades.nova_charge.to_f32() * 0.35)
+    g.nova_charge = clamp_f32(g.nova_charge + passive_nova * DT, 0.0, 100.0)
+
+    // Auto-fire cannon
+    g.fire_cd = g.fire_cd - DT
+    if g.fire_cd <= 0.0 {
+        let rate = 1.0 + g.upgrades.overclock.to_f32() * 0.22
+        g.fire_cd = 0.28 / rate
+        fire_auto_weapon(mut g)
+    }
+
+    step_wave_director(mut g)
+    step_orbit_blades(mut g)
+    step_mines(mut g)
+    step_bullets(mut g)
+    if !(g.phase is Phase.Playing) {
+        step_fx(mut g)
+        return
+    }
+    step_enemies(mut g)
+    if !(g.phase is Phase.Playing) {
+        step_fx(mut g)
+        return
+    }
+    step_orbs(mut g)
+    step_fx(mut g)
+}
+
+priv fn sync_arena_size(mut g: Game, w: f32, h: f32) {
+    if std.f32.is_finite(w) && w >= 240.0 && w <= 1600.0 {
+        g.arena_w = w
+    }
+    if std.f32.is_finite(h) && h >= 300.0 && h <= 2000.0 {
+        g.arena_h = h
+    }
+}
+
+/// Pure Blood `ui.App` update handler shared by iOS, Android, Web, and tests.
+pub fn on(mut g: Game, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let c = move cmds
+    match msg {
+        .StartRun => {
+            g.start_run()
+            if !g.tick_armed {
+                g.tick_armed = true
+                c.after(std.time.millis(16i64), Msg.Tick)
+            }
+        }
+        .RestartRun => {
+            g.start_run()
+            if !g.tick_armed {
+                g.tick_armed = true
+                c.after(std.time.millis(16i64), Msg.Tick)
+            }
+        }
+        .Tick => {
+            g.step_tick()
+            if g.phase is Phase.Playing || g.phase is Phase.Title || g.shake_t > 0.0 || g.flash_alpha > 0.0 {
+                g.tick_armed = true
+                c.after(std.time.millis(16i64), Msg.Tick)
+            } else {
+                g.tick_armed = false
+            }
+        }
+        .TogglePause => {
+            match g.phase {
+                .Playing => {
+                    g.phase = Phase.Paused
+                    g.dragging = false
+                }
+                .Paused => {
+                    g.phase = Phase.Playing
+                    if !g.tick_armed {
+                        g.tick_armed = true
+                        c.after(std.time.millis(16i64), Msg.Tick)
+                    }
+                }
+                _ => {}
+            }
+        }
+        .ToggleMute => {
+            g.stats.muted = !g.stats.muted
+            g.dirty_snapshot = true
+        }
+        .TriggerNova => {
+            let _ = g.trigger_nova()
+        }
+        .PickUpgrade { slot } => {
+            g.apply_upgrade(slot)
+            if !g.tick_armed {
+                g.tick_armed = true
+                c.after(std.time.millis(16i64), Msg.Tick)
+            }
+        }
+        .DragStart { x, y, w, h } => {
+            sync_arena_size(mut g, w, h)
+            if g.phase is Phase.Playing {
+                g.dragging = true
+                g.drag_prev_x = x
+                g.drag_prev_y = y
+                g.drag_start_x = x
+                g.drag_start_y = y
+                g.drag_moved = 0.0
+                if !g.tick_armed {
+                    g.tick_armed = true
+                    c.after(std.time.millis(16i64), Msg.Tick)
+                }
+            }
+        }
+        .DragMove { x, y, w, h } => {
+            sync_arena_size(mut g, w, h)
+            if g.phase is Phase.Playing && g.dragging {
+                let ddx = x - g.drag_prev_x
+                let ddy = y - g.drag_prev_y
+                g.drag_prev_x = x
+                g.drag_prev_y = y
+                g.drag_moved = g.drag_moved + std.f32.sqrt(ddx * ddx + ddy * ddy)
+                // 1.15x relative thumb tracking so one thumb reaches all corners comfortably
+                g.target_x = clamp_f32(g.target_x + ddx * 1.15, MARGIN, g.arena_w - MARGIN)
+                g.target_y = clamp_f32(g.target_y + ddy * 1.15, MARGIN, g.arena_h - MARGIN)
+            }
+        }
+        .DragEnd => {
+            if g.phase is Phase.Playing {
+                // Quick double-tap anywhere triggers Overdrive Nova when charged!
+                if g.drag_moved < 10.0 {
+                    if g.last_tap_age < 0.34 {
+                        let _ = g.trigger_nova()
+                        g.last_tap_age = 10.0
+                    } else {
+                        g.last_tap_age = 0.0
+                    }
+                }
+            }
+            g.dragging = false
+        }
+        .KeyMove { dx, dy } => {
+            if g.phase is Phase.Playing {
+                g.target_x = clamp_f32(g.target_x + dx.to_f32() * 26.0, MARGIN, g.arena_w - MARGIN)
+                g.target_y = clamp_f32(g.target_y + dy.to_f32() * 26.0, MARGIN, g.arena_h - MARGIN)
+            }
+        }
+    }
+    move c
+}

@@ -1,0 +1,815 @@
+/// Pure-Blood cross-platform GPU UI renderer for HEMOCORE.
+///
+/// Uses only `QuadInst` (rounded rects, circles, rings, gradients, shadows) and `TextRun`
+/// so visuals render identically at 60fps on iOS (Metal), Android (Vulkan 1.1), and Web (WebGPU/2D).
+namespace hemocore
+
+priv const BG_VOID: u32 = 0x07080Fu32
+priv const BG_PANEL: u32 = 0x111322u32
+priv const BG_CARD: u32 = 0x16192Cu32
+priv const CRIMSON: u32 = 0xFF1E4Bu32
+priv const CRIMSON_BRIGHT: u32 = 0xFF476Cu32
+priv const CRIMSON_DARK: u32 = 0x8F0B29u32
+priv const CYAN: u32 = 0x00E5FFu32
+priv const GOLD: u32 = 0xFFB800u32
+priv const VIOLET: u32 = 0xB54DFFu32
+priv const EMERALD: u32 = 0x10E88Au32
+priv const TEXT_MAIN: u32 = 0xF5F6FAu32
+priv const TEXT_MUTED: u32 = 0x8F95B2u32
+
+priv fn rgb(hex: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(hex, a)
+}
+
+priv fn clamp_nonneg(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else { v }
+}
+
+priv fn place_shape(
+    mut v: ui.View<Msg>,
+    ix: u64,
+    cx: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    st: ui.StyleId,
+    arena_w: f32,
+    arena_h: f32,
+) {
+    let x = cx - w * 0.5
+    let y = cy - h * 0.5
+    if x + w < -8.0 || y + h < -8.0 || x > arena_w + 8.0 || y > arena_h + 8.0 {
+        return
+    }
+    let lx = clamp_nonneg(x)
+    let ty = clamp_nonneg(y)
+    let rw = if x < 0.0 { w + x } else { w }
+    let rh = if y < 0.0 { h + y } else { h }
+    if rw <= 0.5 || rh <= 0.5 { return }
+    v.stack_ix(
+        ix,
+        ui.Box {
+            w: .Fill,
+            h: .Fill,
+            pad: ui.Insets { left: lx, top: ty, right: 0.0, bottom: 0.0 },
+        },
+        |mut v| {
+            v.rect("q", ui.Box { w: .Fixed { pt: rw }, h: .Fixed { pt: rh }, style: st })
+        },
+    )
+}
+
+priv fn draw_backdrop(g: Game, mut v: ui.View<Msg>, sx: f32, sy: f32) {
+    let cx = g.arena_w * 0.5 + sx
+    let cy = g.arena_h * 0.48 + sy
+    let pulse = 0.5 + 0.5 * std.f32.sin(g.time_s * 1.8)
+
+    // Concentric tactical radar rings
+    let ring_outer = v.style(ui.Style {
+        corners: .Circle,
+        border_w: 1.0,
+        border: .Some(rgb(CRIMSON, 0.10 + pulse * 0.05)),
+    })
+    let ring_mid = v.style(ui.Style {
+        corners: .Circle,
+        border_w: 1.0,
+        border: .Some(rgb(CYAN, 0.07 + pulse * 0.03)),
+    })
+    place_shape(mut v, 100u64, cx, cy, 320.0, 320.0, ring_outer, g.arena_w, g.arena_h)
+    place_shape(mut v, 101u64, cx, cy, 190.0, 190.0, ring_mid, g.arena_w, g.arena_h)
+
+    // Subtle drifting starfield (10 deterministic ambient motes)
+    let star_st = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(0xC8D2FFu32, 0.24)) })
+    for k in 0u64..10u64 {
+        let kf = k.to_f32()
+        let x = ((kf * 97.3 + 31.0) % g.arena_w)
+        let raw_y = (kf * 143.7 + g.time_s * (14.0 + (k % 3u64).to_f32() * 7.0)) % g.arena_h
+        let sz = if (k % 3u64) == 0u64 { 3.0 } else { 2.0 }
+        place_shape(mut v, 102u64 + k, x + sx * 0.3, raw_y + sy * 0.3, sz, sz, star_st, g.arena_w, g.arena_h)
+    }
+}
+
+priv fn draw_entities(g: Game, mut v: ui.View<Msg>, sx: f32, sy: f32) {
+    // 1. Expanding shockwave rings
+    for i in 0u64..MAX_RINGS {
+        if !g.rings[i].active { continue }
+        let r = g.rings[i]
+        let alpha = ui.clamp01(r.life / r.max_life) * 0.78
+        let st = v.style(ui.Style {
+            corners: .Circle,
+            border_w: 2.5,
+            border: .Some(rgb(r.color_rgb, alpha)),
+        })
+        let d = r.radius * 2.0
+        place_shape(mut v, 200u64 + i, r.x + sx, r.y + sy, d, d, st, g.arena_w, g.arena_h)
+    }
+
+    // 2. Plasma mines
+    let mine_st = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(CRIMSON, 0.55)),
+        border_w: 2.0,
+        border: .Some(rgb(GOLD, 0.90)),
+    })
+    for i in 0u64..MAX_MINES {
+        if !g.mines[i].active { continue }
+        let m = g.mines[i]
+        let pulse = 14.0 + 3.0 * std.f32.sin(g.time_s * 10.0 + i.to_f32())
+        place_shape(mut v, 300u64 + i, m.x + sx, m.y + sy, pulse, pulse, mine_st, g.arena_w, g.arena_h)
+    }
+
+    // 3. XP & Heal orbs
+    let xp_st = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(GOLD, 0.95)),
+        border_w: 1.5,
+        border: .Some(rgb(0xFFF3B0u32, 0.9)),
+    })
+    let heal_st = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(EMERALD, 0.95)),
+        border_w: 2.0,
+        border: .Some(rgb(0xC8FFE8u32, 0.95)),
+    })
+    for i in 0u64..MAX_ORBS {
+        if !g.orbs[i].active { continue }
+        let o = g.orbs[i]
+        let sz = if o.is_heal { 13.0 } else { 8.5 }
+        let st = if o.is_heal { heal_st } else { xp_st }
+        place_shape(mut v, 400u64 + i, o.x + sx, o.y + sy, sz, sz, st, g.arena_w, g.arena_h)
+    }
+
+    // 4. Player bullets
+    let pbullet_st = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(0xFFF2F5u32, 1.0)),
+        border_w: 2.0,
+        border: .Some(rgb(CRIMSON_BRIGHT, 0.95)),
+    })
+    let pierce_st = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(0xE8FFFFu32, 1.0)),
+        border_w: 2.5,
+        border: .Some(rgb(CYAN, 0.95)),
+    })
+    for i in 0u64..MAX_BULLETS {
+        if !g.bullets[i].active { continue }
+        let b = g.bullets[i]
+        let d = b.radius * 2.0
+        let st = if b.pierce_left > 0u8 { pierce_st } else { pbullet_st }
+        place_shape(mut v, 500u64 + i, b.x + sx, b.y + sy, d, d, st, g.arena_w, g.arena_h)
+    }
+
+    // 5. Enemy bullets
+    let ebullet_st = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(0xFF2A55u32, 0.95)),
+        border_w: 2.0,
+        border: .Some(rgb(0xFFD6E0u32, 0.95)),
+    })
+    for i in 0u64..MAX_EBULLETS {
+        if !g.ebullets[i].active { continue }
+        let b = g.ebullets[i]
+        let d = b.radius * 2.0
+        place_shape(mut v, 600u64 + i, b.x + sx, b.y + sy, d, d, ebullet_st, g.arena_w, g.arena_h)
+    }
+
+    // 6. Enemies
+    let swarmer_st = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(0xE63946u32, 0.95)),
+        border_w: 2.0,
+        border: .Some(rgb(0xFF9F1Cu32, 0.9)),
+    })
+    let sniper_st = v.style(ui.Style {
+        radius: 5.0,
+        bg: .Some(rgb(0x0B2545u32, 0.95)),
+        border_w: 2.5,
+        border: .Some(rgb(CYAN, 0.95)),
+    })
+    let splitter_st = v.style(ui.Style {
+        radius: 6.0,
+        bg: .Some(rgb(VIOLET, 0.90)),
+        border_w: 2.5,
+        border: .Some(rgb(0xF0C6FFu32, 0.90)),
+    })
+    let mini_st = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(0xD28AFFu32, 0.95)),
+        border_w: 1.5,
+        border: .Some(rgb(0xFFFFFFu32, 0.8)),
+    })
+    let charger_st = v.style(ui.Style {
+        corners: .Capsule,
+        bg: .Some(rgb(GOLD, 0.95)),
+        border_w: 2.0,
+        border: .Some(rgb(0xFFF3B0u32, 0.95)),
+    })
+    let boss_st = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(CRIMSON_DARK, 0.95)),
+        border_w: 4.0,
+        border: .Some(rgb(CRIMSON_BRIGHT, 1.0)),
+    })
+    let flash_st = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(0xFFFFFFu32, 1.0)),
+        border_w: 2.0,
+        border: .Some(rgb(0xFFD6E0u32, 1.0)),
+    })
+
+    for i in 0u64..MAX_ENEMIES {
+        if !g.enemies[i].active { continue }
+        let e = g.enemies[i]
+        let d = e.radius * 2.0
+        let st = if e.flash_t > 0.0 {
+            flash_st
+        } else {
+            match e.kind {
+                .Swarmer => swarmer_st
+                .Sniper => sniper_st
+                .Splitter => splitter_st
+                .MiniSplit => mini_st
+                .Charger => charger_st
+                .Boss => boss_st
+            }
+        }
+        place_shape(mut v, 700u64 + i, e.x + sx, e.y + sy, d, d, st, g.arena_w, g.arena_h)
+    }
+
+    // 7. Orbiting cyan plasma blades
+    let n_blades = g.upgrades.orbit_blades.to_u64()
+    if n_blades > 0u64 {
+        let blade_st = v.style(ui.Style {
+            corners: .Circle,
+            bg: .Some(rgb(CYAN, 0.95)),
+            border_w: 2.5,
+            border: .Some(rgb(0xFFFFFFu32, 0.95)),
+        })
+        let tau: f32 = 6.2831853
+        for b in 0u64..n_blades {
+            let ang = g.orbit_angle + b.to_f32() * (tau / n_blades.to_f32())
+            let (sa, ca) = std.f32.sin_cos(ang)
+            let bx = g.px + ca * 46.0 + sx
+            let by = g.py + sa * 46.0 + sy
+            place_shape(mut v, 800u64 + b, bx, by, 15.0, 15.0, blade_st, g.arena_w, g.arena_h)
+        }
+    }
+
+    // 8. Particles
+    for i in 0u64..MAX_PARTICLES {
+        if !g.particles[i].active { continue }
+        let p = g.particles[i]
+        let a = ui.clamp01(p.life / p.max_life)
+        let st = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(p.color_rgb, a)) })
+        let sz = p.size * (0.45 + 0.55 * a)
+        place_shape(mut v, 900u64 + i, p.x + sx, p.y + sy, sz, sz, st, g.arena_w, g.arena_h)
+    }
+
+    // 9. Player ship (outer aura + hull + hot core)
+    if !(g.phase is Phase.GameOver) {
+        let blink = g.invuln_t > 0.0 && ((g.tick_count / 4u64) % 2u64) == 0u64
+        let aura_alpha = if g.nova_charge >= 99.9 {
+            0.55 + 0.30 * std.f32.sin(g.time_s * 9.0)
+        } else {
+            0.22
+        }
+        let aura_col = if g.nova_charge >= 99.9 { GOLD } else { CRIMSON }
+        let aura_st = v.style(ui.Style {
+            corners: .Circle,
+            bg: .Some(rgb(aura_col, aura_alpha * 0.25)),
+            border_w: 2.0,
+            border: .Some(rgb(aura_col, aura_alpha)),
+        })
+        place_shape(mut v, 950u64, g.px + sx, g.py + sy, 42.0, 42.0, aura_st, g.arena_w, g.arena_h)
+
+        if !blink {
+            let hull_st = v.style(ui.Style {
+                corners: .Circle,
+                bg: .Some(rgb(CRIMSON, 1.0)),
+                border_w: 2.5,
+                border: .Some(rgb(0xFF9EB5u32, 1.0)),
+            })
+            let core_st = v.style(ui.Style {
+                corners: .Circle,
+                bg: .Some(rgb(0xFFFFFFu32, 0.98)),
+            })
+            let d = PLAYER_RADIUS * 2.0
+            place_shape(mut v, 951u64, g.px + sx, g.py + sy, d, d, hull_st, g.arena_w, g.arena_h)
+            place_shape(mut v, 952u64, g.px + sx, g.py + sy, 10.0, 10.0, core_st, g.arena_w, g.arena_h)
+        }
+    }
+}
+
+priv fn draw_top_hud(g: Game, mut v: ui.View<Msg>) {
+    let hud_bg = v.style(ui.Style {
+        bg: .Some(rgb(BG_PANEL, 0.88)),
+        border_w: 1.0,
+        border: .Some(rgb(0x282E4Cu32, 0.7)),
+        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 8.0 },
+    })
+    let score_font = v.style(ui.Style {
+        font: ui.Font.sized(20.0, ui.FACE_TABULAR_MONO),
+        color: .Some(rgb(TEXT_MAIN, 1.0)),
+    })
+    let sub_font = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        color: .Some(rgb(TEXT_MUTED, 1.0)),
+    })
+    let wave_pill = v.style(ui.Style {
+        corners: .Capsule,
+        bg: .Some(rgb(CRIMSON, 0.20)),
+        border_w: 1.0,
+        border: .Some(rgb(CRIMSON, 0.65)),
+        pad: ui.Insets.xy(10.0, 4.0),
+        font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(0xFF8FA6u32, 1.0)),
+    })
+    let combo_pill = v.style(ui.Style {
+        corners: .Capsule,
+        bg: .Some(rgb(GOLD, 0.22)),
+        border_w: 1.0,
+        border: .Some(rgb(GOLD, 0.75)),
+        pad: ui.Insets.xy(8.0, 3.0),
+        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(GOLD, 1.0)),
+    })
+    let pause_btn = v.style(ui.Style {
+        radius: 8.0,
+        bg: .Some(rgb(BG_CARD, 0.95)),
+        border_w: 1.0,
+        border: .Some(rgb(0x363E66u32, 0.9)),
+        pad: ui.Insets.xy(10.0, 6.0),
+        font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(TEXT_MAIN, 1.0)),
+    })
+
+    v.col("hud-top", ui.Box { w: .Fill, h: .Hug, style: hud_bg, gap: 6.0 }, |mut v| {
+        v.row("hud-r1", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.col("score-col", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
+                v.text("score", "${g.score}", score_font)
+                v.row("sub-row", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    v.text("lvl", "LV ${g.level}", sub_font)
+                    if g.combo > 1u32 {
+                        v.text("combo", "x${g.combo}", combo_pill)
+                    }
+                })
+            })
+            v.text("wave", "WAVE ${g.wave}", wave_pill)
+            v.button_styled("pause", "II", pause_btn, Msg.TogglePause)
+        })
+
+        // HP pips row
+        v.row("hp-row", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+            let hp_on = v.style(ui.Style {
+                corners: .Capsule,
+                bg: .Some(rgb(CRIMSON, 1.0)),
+                border_w: 1.0,
+                border: .Some(rgb(0xFF9EB5u32, 0.9)),
+            })
+            let hp_off = v.style(ui.Style {
+                corners: .Capsule,
+                bg: .Some(rgb(0x232740u32, 0.9)),
+                border_w: 1.0,
+                border: .Some(rgb(0x353B5Eu32, 0.7)),
+            })
+            for k in 0u64..g.max_hp.to_u64() {
+                let st = if k < g.hp.to_u64() { hp_on } else { hp_off }
+                v.stack_ix(k, ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 8.0 } }, |mut v| {
+                    v.rect("pip", ui.Box { w: .Fill, h: .Fill, style: st })
+                })
+            }
+            v.space()
+            v.text("kills", "${g.kills} KILLS", sub_font)
+        })
+
+        // XP bar
+        let xp_ratio = if g.xp_next > 0u32 { ui.clamp01(g.xp.to_f32() / g.xp_next.to_f32()) } else { 0.0 }
+        let xp_w = ui.clamp01(xp_ratio) * (g.arena_w - 28.0)
+        let xp_track = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x1D2238u32, 1.0)) })
+        let xp_fill = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(GOLD, 0.95)) })
+        v.stack("xp-track", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: xp_track }, |mut v| {
+            if xp_w > 1.0 {
+                v.rect("xp-fill", ui.Box { w: .Fixed { pt: xp_w }, h: .Fill, style: xp_fill })
+            }
+        })
+
+        // Boss health bar when a Dreadnought Boss is active
+        let boss_ratio: f32 = -1.0
+        for i in 0u64..MAX_ENEMIES {
+            if g.enemies[i].active && (g.enemies[i].kind is EnemyKind.Boss) {
+                boss_ratio = ui.clamp01(g.enemies[i].hp / g.enemies[i].max_hp)
+                break
+            }
+        }
+        if boss_ratio >= 0.0 {
+            let boss_lbl = v.style(ui.Style {
+                font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+                color: .Some(rgb(CRIMSON_BRIGHT, 1.0)),
+            })
+            let boss_track = v.style(ui.Style {
+                corners: .Capsule,
+                bg: .Some(rgb(0x280D1Au32, 1.0)),
+                border_w: 1.0,
+                border: .Some(rgb(CRIMSON, 0.7)),
+            })
+            let boss_fill = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(CRIMSON, 1.0)) })
+            v.text("boss-lbl", "DREADNOUGHT BOSS", boss_lbl)
+            let bw = boss_ratio * (g.arena_w - 28.0)
+            v.stack("boss-bar", ui.Box { w: .Fill, h: .Fixed { pt: 8.0 }, style: boss_track }, |mut v| {
+                if bw > 1.0 {
+                    v.rect("boss-fill", ui.Box { w: .Fixed { pt: bw }, h: .Fill, style: boss_fill })
+                }
+            })
+        }
+    })
+}
+
+priv fn draw_bottom_bar(g: Game, mut v: ui.View<Msg>) {
+    let ready = g.nova_charge >= 99.9
+    let pct = g.nova_charge.to_u32()
+    let bar_bg = v.style(ui.Style {
+        bg: .Some(rgb(BG_PANEL, 0.92)),
+        border_w: 1.0,
+        border: .Some(rgb(0x282E4Cu32, 0.7)),
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 12.0 },
+    })
+    let btn_st = if ready {
+        v.style(ui.Style {
+            radius: 12.0,
+            gradient: .Some(ui.Gradient { from: rgb(CRIMSON, 1.0), to: rgb(0xFF5E3Au32, 1.0), rim_alpha: 0.35 }),
+            border_w: 1.5,
+            border: .Some(rgb(GOLD, 0.95)),
+            pad: ui.Insets.xy(12.0, 11.0),
+            font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center),
+            color: .Some(rgb(0xFFFFFFu32, 1.0)),
+        })
+    } else {
+        v.style(ui.Style {
+            radius: 12.0,
+            bg: .Some(rgb(BG_CARD, 0.95)),
+            border_w: 1.0,
+            border: .Some(rgb(0x30385Au32, 0.9)),
+            pad: ui.Insets.xy(12.0, 11.0),
+            font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center),
+            color: .Some(rgb(TEXT_MUTED, 1.0)),
+        })
+    }
+
+    v.col("hud-bottom", ui.Box { w: .Fill, h: .Hug, style: bar_bg, gap: 6.0 }, |mut v| {
+        let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x1C2036u32, 1.0)) })
+        let fill_st = v.style(ui.Style {
+            corners: .Capsule,
+            bg: .Some(if ready { rgb(GOLD, 1.0) } else { rgb(CRIMSON, 0.85) }),
+        })
+        let fill_w = ui.clamp01(g.nova_charge / 100.0) * (g.arena_w - 28.0)
+        v.stack("nova-track", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: track_st }, |mut v| {
+            if fill_w > 1.0 {
+                v.rect("nova-fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+            }
+        })
+        let label = if ready { "OVERDRIVE NOVA READY — TAP!" } else { "OVERDRIVE NOVA  ${pct}%" }
+        v.button_box("nova-btn", label, .Fill, .Hug, btn_st, Msg.TriggerNova)
+    })
+}
+
+priv fn draw_title_overlay(g: Game, mut v: ui.View<Msg>) {
+    let overlay_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(rgb(BG_VOID, 0.84)),
+        pad: ui.Insets.all(24.0),
+    })
+    let badge_st = v.style(ui.Style {
+        corners: .Capsule,
+        bg: .Some(rgb(CRIMSON, 0.16)),
+        border_w: 1.0,
+        border: .Some(rgb(CRIMSON, 0.65)),
+        pad: ui.Insets.xy(12.0, 5.0),
+        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(0xFF8DA6u32, 1.0)),
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.aligned(38.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(TEXT_MAIN, 1.0)),
+    })
+    let subtitle_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
+        color: .Some(rgb(TEXT_MUTED, 1.0)),
+    })
+    let emblem_outer = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(CRIMSON, 0.18)),
+        border_w: 2.5,
+        border: .Some(rgb(CRIMSON_BRIGHT, 0.90)),
+    })
+    let emblem_inner = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(rgb(CRIMSON, 1.0)),
+        border_w: 3.0,
+        border: .Some(rgb(0xFFFFFFu32, 0.95)),
+    })
+    let play_st = v.style(ui.Style {
+        radius: 16.0,
+        gradient: .Some(ui.Gradient { from: rgb(CRIMSON, 1.0), to: rgb(0xC81048u32, 1.0), vertical: true, rim_alpha: 0.30 }),
+        border_w: 1.5,
+        border: .Some(rgb(0xFF9EB5u32, 0.85)),
+        pad: ui.Insets.xy(24.0, 16.0),
+        font: ui.Font.aligned(18.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(0xFFFFFFu32, 1.0)),
+    })
+    let stat_card = v.style(ui.Style {
+        radius: 12.0,
+        bg: .Some(rgb(BG_CARD, 0.92)),
+        border_w: 1.0,
+        border: .Some(rgb(0x2B3252u32, 0.9)),
+        pad: ui.Insets.xy(16.0, 10.0),
+    })
+    let hint_st = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center),
+        color: .Some(rgb(TEXT_MUTED, 0.9)),
+    })
+    let mute_st = v.style(ui.Style {
+        radius: 10.0,
+        bg: .Some(rgb(BG_CARD, 0.85)),
+        border_w: 1.0,
+        border: .Some(rgb(0x2F3758u32, 0.85)),
+        pad: ui.Insets.xy(14.0, 8.0),
+        font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center),
+        color: .Some(rgb(TEXT_MUTED, 1.0)),
+    })
+
+    v.col("title-ov", ui.Box { w: .Fill, h: .Fill, style: overlay_st, align: .Center, justify: .Center, gap: 18.0 }, |mut v| {
+        v.text("studio", "SUPERINTELLIGENCECO · BLOOD ENGINE", badge_st)
+        v.stack("emblem", ui.Box { w: .Fixed { pt: 86.0 }, h: .Fixed { pt: 86.0 }, style: emblem_outer, pad: ui.Insets.all(21.0) }, |mut v| {
+            v.rect("emblem-core", ui.Box { w: .Fill, h: .Fill, style: emblem_inner })
+        })
+        v.col("title-block", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }, |mut v| {
+            v.text("name", "HEMOCORE", title_st)
+            v.text("sub", "ONE-THUMB NEON ORBITAL SURVIVOR", subtitle_st)
+        })
+        if g.stats.best_score > 0u64 {
+            v.row("pb-row", ui.Box { w: .Hug, h: .Hug, style: stat_card, gap: 22.0 }, |mut v| {
+                v.text("pb-score", "BEST ${g.stats.best_score}", subtitle_st)
+                v.text("pb-wave", "WAVE ${g.stats.best_wave}", subtitle_st)
+            })
+        }
+        v.button_box("play-btn", "TAP TO LAUNCH", .Fill, .Hug, play_st, Msg.StartRun)
+        v.text("hint", "Drag anywhere to steer · Auto-fire · Double-tap or tap Nova", hint_st)
+        let sound_txt = if g.stats.muted { "SFX: MUTED" } else { "SFX: ON" }
+        v.button_styled("mute-title", sound_txt, mute_st, Msg.ToggleMute)
+    })
+}
+
+priv fn draw_levelup_overlay(g: Game, mut v: ui.View<Msg>) {
+    let overlay_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(rgb(BG_VOID, 0.86)),
+        pad: ui.Insets.all(20.0),
+    })
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.aligned(24.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(GOLD, 1.0)),
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+        color: .Some(rgb(TEXT_MUTED, 1.0)),
+    })
+    let desc_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        color: .Some(rgb(0xC6CCE6u32, 1.0)),
+    })
+
+    v.col("lvl-ov", ui.Box { w: .Fill, h: .Fill, style: overlay_st, align: .Center, justify: .Center, gap: 14.0 }, |mut v| {
+        v.text("lvl-hdr", "LEVEL ${g.level} — UPGRADE", hdr_st)
+        v.text("lvl-sub", "Choose one core mutation", sub_st)
+
+        for slot in 0u64..3u64 {
+            let upg = g.choices[slot]
+            let acc = upgrade_accent(upg)
+            let cur_lv = upgrade_level(g.upgrades, upg)
+            let card_st = v.style(ui.Style {
+                radius: 14.0,
+                bg: .Some(rgb(BG_CARD, 0.98)),
+                border_w: 1.5,
+                border: .Some(rgb(acc, 0.85)),
+                pad: ui.Insets.xy(16.0, 14.0),
+            })
+            let title_st = v.style(ui.Style {
+                font: ui.Font.sized(15.0, ui.FACE_BOLD),
+                color: .Some(rgb(acc, 1.0)),
+            })
+            let lv_st = v.style(ui.Style {
+                corners: .Capsule,
+                bg: .Some(rgb(acc, 0.18)),
+                pad: ui.Insets.xy(8.0, 3.0),
+                font: ui.Font.sized(11.0, ui.FACE_BOLD),
+                color: .Some(rgb(acc, 1.0)),
+            })
+            v.col_ix(slot, ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 6.0 }, |mut v| {
+                v.row("c-top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }, |mut v| {
+                    v.text("c-name", upgrade_title(upg), title_st)
+                    v.text("c-lv", "LV ${cur_lv} -> ${cur_lv + 1u8}", lv_st)
+                })
+                v.text("c-desc", upgrade_desc(upg), desc_st)
+            })
+            v.on_click(Msg.PickUpgrade { slot: slot.to_u8() })
+        }
+    })
+}
+
+priv fn draw_pause_overlay(g: Game, mut v: ui.View<Msg>) {
+    let overlay_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(rgb(BG_VOID, 0.84)),
+        pad: ui.Insets.all(28.0),
+    })
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.aligned(28.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(TEXT_MAIN, 1.0)),
+    })
+    let primary = v.style(ui.Style {
+        radius: 14.0,
+        bg: .Some(rgb(CRIMSON, 1.0)),
+        pad: ui.Insets.xy(20.0, 14.0),
+        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(0xFFFFFFu32, 1.0)),
+    })
+    let secondary = v.style(ui.Style {
+        radius: 14.0,
+        bg: .Some(rgb(BG_CARD, 0.96)),
+        border_w: 1.0,
+        border: .Some(rgb(0x363E66u32, 0.9)),
+        pad: ui.Insets.xy(20.0, 12.0),
+        font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center),
+        color: .Some(rgb(TEXT_MAIN, 1.0)),
+    })
+
+    v.col("pause-ov", ui.Box { w: .Fill, h: .Fill, style: overlay_st, align: .Center, justify: .Center, gap: 14.0 }, |mut v| {
+        v.text("p-title", "PAUSED", hdr_st)
+        v.button_box("p-resume", "RESUME", .Fill, .Hug, primary, Msg.TogglePause)
+        let sound_txt = if g.stats.muted { "SOUND: MUTED" } else { "SOUND: ON" }
+        v.button_box("p-mute", sound_txt, .Fill, .Hug, secondary, Msg.ToggleMute)
+        v.button_box("p-restart", "RESTART RUN", .Fill, .Hug, secondary, Msg.RestartRun)
+    })
+}
+
+priv fn draw_gameover_overlay(g: Game, mut v: ui.View<Msg>) {
+    let overlay_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(rgb(BG_VOID, 0.88)),
+        pad: ui.Insets.all(24.0),
+    })
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.aligned(28.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(CRIMSON_BRIGHT, 1.0)),
+    })
+    let pb_st = v.style(ui.Style {
+        corners: .Capsule,
+        bg: .Some(rgb(GOLD, 0.22)),
+        border_w: 1.0,
+        border: .Some(rgb(GOLD, 0.9)),
+        pad: ui.Insets.xy(12.0, 4.0),
+        font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(GOLD, 1.0)),
+    })
+    let card_st = v.style(ui.Style {
+        radius: 16.0,
+        bg: .Some(rgb(BG_CARD, 0.96)),
+        border_w: 1.0,
+        border: .Some(rgb(0x2F365Au32, 0.9)),
+        pad: ui.Insets.all(18.0),
+    })
+    let k_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        color: .Some(rgb(TEXT_MUTED, 1.0)),
+    })
+    let v_st = v.style(ui.Style {
+        font: ui.Font.sized(15.0, ui.FACE_TABULAR_MONO),
+        color: .Some(rgb(TEXT_MAIN, 1.0)),
+    })
+    let retry_st = v.style(ui.Style {
+        radius: 16.0,
+        gradient: .Some(ui.Gradient { from: rgb(CRIMSON, 1.0), to: rgb(0xC81048u32, 1.0), vertical: true, rim_alpha: 0.3 }),
+        border_w: 1.5,
+        border: .Some(rgb(0xFF9EB5u32, 0.85)),
+        pad: ui.Insets.xy(24.0, 16.0),
+        font: ui.Font.aligned(17.0, ui.FACE_BOLD, .Center),
+        color: .Some(rgb(0xFFFFFFu32, 1.0)),
+    })
+
+    v.col("over-ov", ui.Box { w: .Fill, h: .Fill, style: overlay_st, align: .Center, justify: .Center, gap: 16.0 }, |mut v| {
+        v.text("go-title", "CORE SHATTERED", hdr_st)
+        if g.new_best {
+            v.text("go-pb", "NEW HIGH SCORE!", pb_st)
+        }
+        v.col("go-stats", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 10.0 }, |mut v| {
+            v.row("s1", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }, |mut v| {
+                v.text("k1", "SCORE", k_st)
+                v.text("v1", "${g.score}", v_st)
+            })
+            v.row("s2", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }, |mut v| {
+                v.text("k2", "BEST SCORE", k_st)
+                v.text("v2", "${g.stats.best_score}", v_st)
+            })
+            v.row("s3", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }, |mut v| {
+                v.text("k3", "WAVE REACHED", k_st)
+                v.text("v3", "WAVE ${g.wave} (LV ${g.level})", v_st)
+            })
+            v.row("s4", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }, |mut v| {
+                v.text("k4", "ENEMIES CLEARED", k_st)
+                v.text("v4", "${g.kills}", v_st)
+            })
+        })
+        v.button_box("retry-btn", "PLAY AGAIN", .Fill, .Hug, retry_st, Msg.RestartRun)
+    })
+}
+
+/// Pure Blood `ui.App` draw function shared across iOS, Android, Web, and headless tests.
+pub fn draw(g: Game, mut v: ui.View<Msg>) {
+    // Desktop / Bluetooth keyboard support alongside touch-drag
+    v.key(.Char { ch: ' ' }, ui.Mods {}, Msg.TriggerNova)
+    v.key(.Char { ch: 'p' }, ui.Mods {}, Msg.TogglePause)
+    v.key(.Char { ch: 'm' }, ui.Mods {}, Msg.ToggleMute)
+    v.key(.Char { ch: 'w' }, ui.Mods {}, Msg.KeyMove { dx: 0i8, dy: -1i8 })
+    v.key(.Char { ch: 's' }, ui.Mods {}, Msg.KeyMove { dx: 0i8, dy: 1i8 })
+    v.key(.Char { ch: 'a' }, ui.Mods {}, Msg.KeyMove { dx: -1i8, dy: 0i8 })
+    v.key(.Char { ch: 'd' }, ui.Mods {}, Msg.KeyMove { dx: 1i8, dy: 0i8 })
+    v.key(.Up, ui.Mods {}, Msg.KeyMove { dx: 0i8, dy: -1i8 })
+    v.key(.Down, ui.Mods {}, Msg.KeyMove { dx: 0i8, dy: 1i8 })
+    v.key(.Left, ui.Mods {}, Msg.KeyMove { dx: -1i8, dy: 0i8 })
+    v.key(.Right, ui.Mods {}, Msg.KeyMove { dx: 1i8, dy: 0i8 })
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(rgb(BG_VOID, 1.0)),
+        snap_children: true,
+    })
+
+    // Screen shake offset
+    let sx = if g.shake_t > 0.0 { std.f32.sin(g.time_s * 68.0) * g.shake_mag * ui.clamp01(g.shake_t * 3.0) } else { 0.0 }
+    let sy = if g.shake_t > 0.0 { std.f32.cos(g.time_s * 54.0) * g.shake_mag * ui.clamp01(g.shake_t * 3.0) } else { 0.0 }
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        v.col("layout", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            draw_top_hud(g, mut v)
+
+            let arena_st = v.style(ui.Style {
+                bg: .Some(rgb(BG_VOID, 1.0)),
+                clip_children: true,
+                snap_children: true,
+            })
+            v.stack("arena", ui.Box { w: .Fill, h: .Fill, style: arena_st }, |mut v| {
+                draw_backdrop(g, mut v, sx, sy)
+                draw_entities(g, mut v, sx, sy)
+
+                // Screen hit/nova flash tint
+                if g.flash_alpha > 0.01 {
+                    let flash_st = v.style(ui.Style {
+                        bg: .Some(rgb(CRIMSON, g.flash_alpha * 0.45)),
+                    })
+                    v.rect("flash", ui.Box { w: .Fill, h: .Fill, style: flash_st })
+                }
+
+                // Wave transition banner
+                if g.wave_banner_t > 0.0 && (g.phase is Phase.Playing) {
+                    let is_boss = (g.wave % 5u32) == 0u32
+                    let banner_st = v.style(ui.Style {
+                        corners: .Capsule,
+                        bg: .Some(rgb(if is_boss { CRIMSON } else { BG_PANEL }, 0.88)),
+                        border_w: 1.5,
+                        border: .Some(rgb(if is_boss { GOLD } else { CRIMSON }, 0.9)),
+                        pad: ui.Insets.xy(18.0, 7.0),
+                        font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center),
+                        color: .Some(rgb(0xFFFFFFu32, 1.0)),
+                    })
+                    let btxt = if is_boss { "BOSS WAVE ${g.wave}" } else { "WAVE ${g.wave}" }
+                    v.col("wave-banner-wrap", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { top: 24.0 } }, |mut v| {
+                        v.text("wave-banner", btxt, banner_st)
+                    })
+                }
+            })
+            v.on_drag(|ev| {
+                let lx = ev.x - ev.rect.x
+                let ly = ev.y - ev.rect.y
+                match ev.kind {
+                    .Start => Option.Some(Msg.DragStart { x: lx, y: ly, w: ev.rect.w, h: ev.rect.h })
+                    .Move => Option.Some(Msg.DragMove { x: lx, y: ly, w: ev.rect.w, h: ev.rect.h })
+                    .End | .Cancel => Option.Some(Msg.DragEnd)
+                }
+            })
+
+            draw_bottom_bar(g, mut v)
+        })
+
+        match g.phase {
+            .Title => draw_title_overlay(g, mut v)
+            .LevelUp => draw_levelup_overlay(g, mut v)
+            .Paused => draw_pause_overlay(g, mut v)
+            .GameOver => draw_gameover_overlay(g, mut v)
+            .Playing => {}
+        }
+    })
+}

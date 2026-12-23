@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="HEMOCORE">
+<meta name="theme-color" content="#07080f">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="./icon.svg">
+<link rel="apple-touch-icon" href="./icon.svg">
+<title>HEMOCORE — Blood Mobile Game</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #04050a;
+    color: #f5f6fa; font: 14px/1.4 system-ui, -apple-system, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+    overscroll-behavior: none;
+  }
+  .shell {
+    position: relative;
+    width: min(100vw, 430px);
+    height: min(100dvh, 880px);
+    background: #07080f;
+    border-radius: 26px;
+    overflow: hidden;
+    box-shadow: 0 24px 80px rgba(255, 30, 75, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  }
+  @media (max-width: 460px) {
+    .shell { width: 100vw; height: 100dvh; border-radius: 0; box-shadow: none; }
+  }
+  #surface {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+    cursor: crosshair;
+    background: #07080f;
+  }
+  canvas, #access, #access-overlay, :is(#access, #access-overlay) button {
+    position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
+  }
+  :is(#access, #access-overlay) button {
+    background: none; padding: 0; border: none; color: transparent;
+  }
+  #error {
+    position: absolute; inset: 16px; display: none;
+    background: rgba(20, 8, 14, 0.96); color: #ff9eb5;
+    padding: 16px; border-radius: 12px; border: 1px solid #ff1e4b;
+    font: 12px ui-monospace, monospace; white-space: pre-wrap; z-index: 99;
+  }
+  #error:not([hidden]) { display: block; }
+  .hidden-meta { display: none; }
+</style>
+</head>
+<body>
+  <div class="shell">
+    <div id="surface" data-height="800" role="application" aria-label="HEMOCORE">
+      <canvas id="back" aria-hidden="true"></canvas>
+      <canvas id="labels" aria-hidden="true"></canvas>
+      <div id="access"></div>
+    </div>
+    <p id="error" role="alert" hidden></p>
+  </div>
+  <span id="status" class="hidden-meta"></span>
+  <span id="stats" class="hidden-meta"></span>
+  <span id="counter" class="hidden-meta"></span>
+  <span id="renderer" class="hidden-meta"></span>
+<script type="module">
+// Sync responsive mobile viewport height before Blood's ui.web host mounts.
+const shell = document.querySelector('.shell');
+const surface = document.getElementById('surface');
+const syncHeight = () => {
+  const h = Math.max(520, Math.round(shell.getBoundingClientRect().height));
+  surface.dataset.height = String(h);
+};
+syncHeight();
+window.addEventListener('resize', syncHeight);
+
+// Zero-dependency procedural Web Audio SFX engine unlocked on first user gesture.
+let actx = null;
+let lastShootMs = 0;
+let lastXpMs = 0;
+const ensureAudio = () => {
+  if (!actx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) actx = new AC();
+  }
+  if (actx && actx.state === 'suspended') actx.resume().catch(() => {});
+};
+window.addEventListener('pointerdown', ensureAudio, { passive: true });
+window.addEventListener('keydown', ensureAudio, { passive: true });
+
+function tone(freq, endFreq, dur, type = 'sine', gain = 0.06, delay = 0) {
+  if (!actx || actx.state !== 'running') return;
+  const now = actx.currentTime + delay;
+  const osc = actx.createOscillator();
+  const g = actx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, now);
+  if (endFreq !== freq) {
+    osc.frequency.exponentialRampToValueAtTime(Math.max(30, endFreq), now + dur);
+  }
+  g.gain.setValueAtTime(0.0001, now);
+  g.gain.linearRampToValueAtTime(gain, now + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+  osc.connect(g);
+  g.connect(actx.destination);
+  osc.start(now);
+  osc.stop(now + dur + 0.02);
+}
+
+window.__hemocoreSfx = (mask) => {
+  if (!mask) return;
+  const nowMs = performance.now();
+  if ((mask & 1) && nowMs - lastShootMs > 55) {
+    lastShootMs = nowMs;
+    tone(760, 310, 0.045, 'triangle', 0.035);
+  }
+  if (mask & 2) tone(260, 130, 0.03, 'square', 0.025);
+  if (mask & 4) tone(420, 88, 0.095, 'sawtooth', 0.055);
+  if ((mask & 8) && nowMs - lastXpMs > 35) {
+    lastXpMs = nowMs;
+    tone(880, 1320, 0.065, 'sine', 0.045);
+  }
+  if (mask & 16) {
+    tone(523.25, 523.25, 0.09, 'triangle', 0.07, 0.0);
+    tone(659.25, 659.25, 0.09, 'triangle', 0.07, 0.07);
+    tone(783.99, 783.99, 0.10, 'triangle', 0.075, 0.14);
+    tone(1046.5, 1046.5, 0.18, 'sine', 0.08, 0.21);
+  }
+  if (mask & 32) {
+    tone(175, 42, 0.19, 'sawtooth', 0.09);
+    if (navigator.vibrate) navigator.vibrate(35);
+  }
+  if (mask & 64) {
+    tone(540, 48, 0.34, 'sine', 0.11);
+    tone(980, 220, 0.26, 'triangle', 0.065, 0.02);
+    if (navigator.vibrate) navigator.vibrate([25, 20, 45]);
+  }
+  if (mask & 128) {
+    tone(110, 150, 0.22, 'sawtooth', 0.08, 0.0);
+    tone(150, 95, 0.28, 'sawtooth', 0.08, 0.22);
+  }
+  if (mask & 256) {
+    tone(523.25, 783.99, 0.16, 'sine', 0.065);
+  }
+  if (mask & 512) {
+    tone(330, 165, 0.18, 'sawtooth', 0.075, 0.0);
+    tone(165, 58, 0.32, 'sawtooth', 0.08, 0.16);
+  }
+};
+
+// Binary snapshot persistence in localStorage (32-byte HEMO v1 record).
+const SAVE_KEY = 'hemocore_save_v1';
+window.__hemocoreLoadSave = () => {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return null;
+    const bin = atob(raw);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch { return null; }
+};
+window.__hemocoreStoreSave = (bytes) => {
+  try {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    localStorage.setItem(SAVE_KEY, btoa(bin));
+  } catch {}
+};
+
+import('./host.js');
+</script>
+</body>
+</html>

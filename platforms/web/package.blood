@@ -1,0 +1,20 @@
+Package {
+    name: "hemocore_web"
+    deps: [
+        Dep { name: "ui", source: .Path { path: "../ui" }, allow_ffi: true },
+        Dep { name: "ui.web", source: .Path { path: "../ui/web" } },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "open_surface",
+            "close_surface",
+            "step_surface",
+            "edit_surface",
+            "take_surface_sfx",
+            "save_surface_snapshot",
+            "load_surface_snapshot",
+            "read_surface_*",
+        ]
+    }
+    batches: [Batch { name: "hemocore_web", include: ["pkg/hemocore_web/*.blood"] }]
+}

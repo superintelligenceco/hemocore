@@ -1,0 +1,73 @@
+/// Native iOS (`ios-arm64` / `ios-sim-arm64`) staticlib entry for HEMOCORE.
+///
+/// Implements the `BloodApp.h` ABI consumed by `BloodViewController.m` + Metal (`mac/metal_mac.m`),
+/// plus `blood_ios_take_sfx` so UIKit / AVAudioEngine / UIImpactFeedbackGenerator can trigger
+/// zero-latency procedural audio and haptics on every combat event.
+namespace hemocore_ios
+
+struct IosState {
+    game: hemocore.Game
+    surface: ui.ios.Surface<hemocore.Msg>
+}
+
+@export("blood_ios_open")
+pub fn blood_ios_open(snapshot: [u8]) -> u64 {
+    let g = hemocore.Game.new()
+    if snapshot.len() >= hemocore.SNAPSHOT_LEN {
+        let _ = g.load_snapshot(snapshot)
+    }
+    std.hot.box_new<IosState>(IosState {
+        game: move g,
+        surface: ui.ios.Surface.new<hemocore.Msg>(768u64, ui.tokens.Theme.Dark),
+    })
+}
+
+@export("blood_ios_close")
+pub fn blood_ios_close(handle: u64) -> bool {
+    std.hot.try_box_drop<IosState>(handle)
+}
+
+@export("blood_ios_event")
+pub fn blood_ios_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 needs { ui.WindowHost } {
+    let .Some(s) = std.hot.try_box_take<IosState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<IosState>(handle, move s) }
+    if reduce_motion { s.surface.window.prefer(.Reduced) }
+    if kind == ui.engine.EV_RESIZE {
+        let w = a.to_f32() / 16.0
+        let h = b.to_f32() / 16.0
+        if w >= 240.0 { s.game.arena_w = w }
+        if h >= 420.0 { s.game.arena_h = h - 150.0 }
+    }
+    let _ = text
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    ui.ios.route_with(mut s.surface.window, mut s.game, ev, hemocore.draw, hemocore.on)
+    s.surface.frame_with(s.game, handle, hemocore.draw)
+    let dirty = s.game.dirty_snapshot
+    s.surface.requests(0u32, dirty)
+}
+
+@export("blood_ios_snapshot")
+pub fn blood_ios_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<IosState>(handle) else { return 0u64 }
+    defer { std.hot.box_put<IosState>(handle, move s) }
+    let len = out.len()
+    if len < hemocore.SNAPSHOT_LEN { return hemocore.SNAPSHOT_LEN }
+    s.game.dirty_snapshot = false
+    s.game.encode_snapshot(mut out[0u64..len])
+}
+
+@export("blood_ios_take_sfx")
+pub fn blood_ios_take_sfx(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<IosState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<IosState>(handle, move s) }
+    s.game.take_sfx()
+}

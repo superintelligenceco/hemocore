@@ -1,0 +1,109 @@
+/// Unit, deterministic simulation, binary snapshot, and headless UI tests for HEMOCORE.
+namespace hemocore_tests
+
+test "snapshot round-trip preserves stats and rejects corrupt data" {
+    let g = hemocore.Game.new()
+    g.stats.best_score = 987654u64
+    g.stats.best_wave = 14u32
+    g.stats.total_kills = 4321u64
+    g.stats.runs_played = 19u32
+    g.stats.muted = true
+
+    let buf: [u8; 32] = [0u8; 32]
+    let n = g.encode_snapshot(mut buf)
+    assert n == hemocore.SNAPSHOT_LEN
+
+    let g2 = hemocore.Game.new()
+    assert g2.load_snapshot(buf)
+    assert g2.stats.best_score == 987654u64
+    assert g2.stats.best_wave == 14u32
+    assert g2.stats.total_kills == 4321u64
+    assert g2.stats.runs_played == 19u32
+    assert g2.stats.muted
+
+    // Corrupt magic rejected
+    buf[0u64] = 0x00u8
+    let g3 = hemocore.Game.new()
+    assert !g3.load_snapshot(buf)
+}
+
+test "deterministic 60fps simulation spawns waves, fires bolts, and scores kills" {
+    let g = hemocore.Game.new()
+    g.start_run()
+    assert g.phase is hemocore.Phase.Playing
+    assert g.hp == 5u8
+
+    // Run 600 ticks (~10 seconds of gameplay)
+    for _ in 0u64..600u64 {
+        g.step_tick()
+        if g.phase is hemocore.Phase.LevelUp {
+            g.apply_upgrade(0u8)
+        }
+    }
+    assert g.tick_count == 600u64
+    assert g.kills > 0u32
+    assert g.score > 0u64
+    assert g.stats.best_score == g.score
+}
+
+test "overdrive nova clears enemy bullets and damages enemies" {
+    let g = hemocore.Game.new()
+    g.start_run()
+    g.nova_charge = 100.0
+    g.enemies[0u64] = hemocore.Enemy {
+        active: true,
+        kind: hemocore.EnemyKind.Swarmer,
+        x: g.px + 60.0,
+        y: g.py,
+        hp: 15.0,
+        max_hp: 15.0,
+        radius: 11.0,
+        xp_value: 10u32,
+        score_value: 30u32,
+    }
+    g.ebullets[0u64] = hemocore.EnemyBullet {
+        active: true,
+        x: g.px + 40.0,
+        y: g.py,
+        vx: -100.0,
+        vy: 0.0,
+        radius: 5.5,
+        life: 2.0,
+    }
+
+    assert g.trigger_nova()
+    assert g.nova_charge == 0.0
+    assert !g.ebullets[0u64].active
+    assert !g.enemies[0u64].active
+    assert g.kills == 1u32
+    assert (g.take_sfx() & hemocore.SFX_NOVA) != 0u32
+}
+
+test "headless ui.Scene renders Title, Playing, LevelUp, and GameOver cleanly" {
+    let g = hemocore.Game.new()
+    let scene = ui.Scene.open<hemocore.Msg>(512u64, 390.0, 844.0)
+    let win = ui.Window.headless(.Dark)
+
+    // Render Title
+    let _ = scene.step_with(g, mut win, ui.OutlineText {}, hemocore.draw)
+    assert win.core.fb.quads.len() > 0u64
+
+    // Start run & step
+    let cmds = hemocore.on(mut g, hemocore.Msg.StartRun, ui.Cmds.new<hemocore.Msg>())
+    assert !cmds.is_empty()
+    for _ in 0u64..120u64 {
+        g.step_tick()
+    }
+    let _ = scene.step_with(g, mut win, ui.OutlineText {}, hemocore.draw)
+    assert win.core.fb.quads.len() > 10u64
+
+    // LevelUp overlay
+    g.phase = hemocore.Phase.LevelUp
+    let _ = scene.step_with(g, mut win, ui.OutlineText {}, hemocore.draw)
+    assert win.core.fb.quads.len() > 10u64
+
+    // GameOver overlay
+    g.phase = hemocore.Phase.GameOver
+    let _ = scene.step_with(g, mut win, ui.OutlineText {}, hemocore.draw)
+    assert win.core.fb.quads.len() > 10u64
+}

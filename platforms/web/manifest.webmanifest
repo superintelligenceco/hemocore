@@ -1,0 +1,18 @@
+{
+  "name": "HEMOCORE",
+  "short_name": "HEMOCORE",
+  "description": "One-thumb neon orbital bullet-heaven survivor written 100% in Blood.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#07080f",
+  "theme_color": "#07080f",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
